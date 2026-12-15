@@ -7,8 +7,8 @@ import android.util.Log;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.core.env.AppSystemEnv;
@@ -33,7 +33,9 @@ import top.niunaijun.blackbox.core.system.JarManager;
 public class BlackBoxSystem {
     private static BlackBoxSystem sBlackBoxSystem;
     private final List<ISystemService> mServices = new ArrayList<>();
-    private final static AtomicBoolean isStartup = new AtomicBoolean(false);
+    private boolean mServicesInitialized;
+    private int mReadyServiceCount;
+    private boolean mStartupComplete;
 
     public static BlackBoxSystem getSystem() {
         if (sBlackBoxSystem == null) {
@@ -46,26 +48,34 @@ public class BlackBoxSystem {
         return sBlackBoxSystem;
     }
 
-    public void startup() {
-        if (isStartup.getAndSet(true))
+    public synchronized void startup() {
+        if (mStartupComplete) {
             return;
+        }
         BEnvironment.load();
 
-        mServices.add(BPackageManagerService.get());
-        mServices.add(BUserManagerService.get());
-        mServices.add(BActivityManagerService.get());
-        mServices.add(BJobManagerService.get());
-        mServices.add(BStorageManagerService.get());
-        mServices.add(BPackageInstallerService.get());
-
-        mServices.add(BProcessManagerService.get());
-        mServices.add(BAccountManagerService.get());
-        mServices.add(BLocationManagerService.get());
-        mServices.add(BNotificationManagerService.get());
-
-        for (ISystemService service : mServices) {
-            service.systemReady();
+        if (!mServicesInitialized) {
+            mServices.addAll(Arrays.asList(
+                    BPackageManagerService.get(),
+                    BUserManagerService.get(),
+                    BActivityManagerService.get(),
+                    BJobManagerService.get(),
+                    BStorageManagerService.get(),
+                    BPackageInstallerService.get(),
+                    BProcessManagerService.get(),
+                    BAccountManagerService.get(),
+                    BLocationManagerService.get(),
+                    BNotificationManagerService.get()));
+            mServicesInitialized = true;
         }
+
+        while (mReadyServiceCount < mServices.size()) {
+            mServices.get(mReadyServiceCount).systemReady();
+            mReadyServiceCount++;
+        }
+
+        // Account and package state must be loaded before replaying a partially completed deletion.
+        BUserManagerService.get().recoverPendingDeletions();
 
         List<String> preInstallPackages = AppSystemEnv.getPreInstallPackages();
         for (String preInstallPackage : preInstallPackages) {
@@ -79,8 +89,6 @@ public class BlackBoxSystem {
         }
         
         JarManager.getInstance().initializeAsync();
-        
-        
-     
+        mStartupComplete = true;
     }
 }

@@ -1,5 +1,6 @@
 package top.niunaijun.blackbox.fake.service;
 
+import android.app.role.RoleManager;
 import android.content.Context;
 
 import java.lang.reflect.Method;
@@ -7,6 +8,8 @@ import java.util.Collections;
 
 import black.android.app.role.BRIRoleManagerStub;
 import black.android.os.BRServiceManager;
+import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
@@ -31,6 +34,30 @@ public class IRoleManagerProxy extends BinderInvocationStub {
     @Override
     public boolean isBadEnv() {
         return false;
+    }
+
+    @ProxyMethod("isRoleAvailable")
+    public static class IsRoleAvailable extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            if (isGuestBrowserRole(args)) {
+                Slog.d(TAG, "Browser role is available to guest " + getGuestPackage());
+                return true;
+            }
+            return method.invoke(who, args);
+        }
+    }
+
+    @ProxyMethod("isRoleAvailableAsUser")
+    public static class IsRoleAvailableAsUser extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            if (isGuestBrowserRole(args)) {
+                Slog.d(TAG, "Browser role is available to guest " + getGuestPackage());
+                return true;
+            }
+            return method.invoke(who, args);
+        }
     }
 
     @ProxyMethod("isRoleHeld")
@@ -63,6 +90,19 @@ public class IRoleManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             return Collections.emptyList();
         }
+    }
+
+    private static boolean isGuestBrowserRole(Object[] args) {
+        return args != null && args.length > 0
+                && RoleManager.ROLE_BROWSER.equals(args[0])
+                && getGuestPackage() != null;
+    }
+
+    private static String getGuestPackage() {
+        String packageName = BActivityThread.getAppPackageName();
+        int userId = BActivityThread.getUserId();
+        return packageName != null && BlackBoxCore.get().isInstalled(packageName, userId)
+                ? packageName : null;
     }
 
     @Override

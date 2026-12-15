@@ -1,6 +1,7 @@
 package com.onebitmonochrome.blacksbbox.view.gallery
 
 import android.content.Context
+import android.util.Log
 import androidx.appcompat.app.AlertDialog
 import com.onebitmonochrome.blacksbbox.R
 import com.onebitmonochrome.blacksbbox.app.AppManager
@@ -8,14 +9,18 @@ import top.niunaijun.blackbox.BlackBoxCore
 import top.niunaijun.blackbox.core.system.user.BUserInfo
 
 object BlackBoxGalleryUserPicker {
+    private const val TAG = "BlackBoxGalleryUserPicker"
 
     fun show(
         context: Context,
         onSelected: (Int) -> Unit,
         onCancelled: (() -> Unit)? = null
     ): Boolean {
-        val users = BlackBoxCore.get().users
-        if (users.isEmpty()) {
+        val users = try {
+            val core = BlackBoxCore.get()
+            core.users.ifEmpty { listOf(core.createUser(0)) }
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not load or create the default BlackBox profile", error)
             return false
         }
         val labels = users.map { labelForUser(it) }.toTypedArray()

@@ -16,6 +16,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.Color
 import android.view.ViewTreeObserver
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.RecyclerView
 
 
@@ -64,13 +65,24 @@ class AppsAdapter : RVHolderFactory() {
 
         override fun setContent(item: AppInfo, isSelected: Boolean, payload: Any?) {
             try {
-                
+                if (item.isAddAction) {
+                    binding.icon.scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    binding.icon.setImageResource(R.drawable.ic_add)
+                    binding.icon.setColorFilter(
+                        ContextCompat.getColor(itemView.context, R.color.fab_tint)
+                    )
+                    currentIcon = null
+                    binding.name.setText(R.string.add_app)
+                    binding.cornerLabel.visibility = View.INVISIBLE
+                    isAttached = true
+                    return
+                }
+
+                binding.icon.scaleType = ImageView.ScaleType.CENTER_CROP
+                binding.icon.clearColorFilter()
                 setIconSafely(item.icon, item.packageName)
-                
-                
-                binding.name.text = item.name ?: "Unknown App"
-                
-                
+                binding.name.text = item.name.ifBlank { "Unknown App" }
+
                 if (item.isXpModule) {
                     binding.cornerLabel.visibility = View.VISIBLE
                 } else {
@@ -154,9 +166,19 @@ class AppsAdapter : RVHolderFactory() {
 
         override fun setContent(item: AppInfo, isSelected: Boolean, payload: Any?) {
             try {
-                
-                binding.icon.setImageDrawable(ColorDrawable(DEFAULT_ICON_COLOR))
-                binding.name.text = item.name ?: "Unknown App"
+                if (item.isAddAction) {
+                    binding.icon.scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    binding.icon.setImageResource(R.drawable.ic_add)
+                    binding.icon.setColorFilter(
+                        ContextCompat.getColor(itemView.context, R.color.fab_tint)
+                    )
+                    binding.name.setText(R.string.add_app)
+                } else {
+                    binding.icon.scaleType = ImageView.ScaleType.CENTER_CROP
+                    binding.icon.clearColorFilter()
+                    binding.icon.setImageDrawable(ColorDrawable(DEFAULT_ICON_COLOR))
+                    binding.name.text = item.name.ifBlank { "Unknown App" }
+                }
                 binding.cornerLabel.visibility = View.INVISIBLE
             } catch (e: Exception) {
                 Log.e(TAG, "Error in fallback ViewHolder: ${e.message}")

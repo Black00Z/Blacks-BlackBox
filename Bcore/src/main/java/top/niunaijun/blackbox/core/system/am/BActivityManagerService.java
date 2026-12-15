@@ -20,6 +20,7 @@ import top.niunaijun.blackbox.core.system.BProcessManagerService;
 import top.niunaijun.blackbox.core.system.ISystemService;
 import top.niunaijun.blackbox.core.system.ProcessRecord;
 import top.niunaijun.blackbox.core.system.pm.BPackageManagerService;
+import top.niunaijun.blackbox.core.system.user.BUserManagerService;
 import top.niunaijun.blackbox.entity.AppConfig;
 import top.niunaijun.blackbox.entity.UnbindRecord;
 import top.niunaijun.blackbox.entity.am.PendingResultData;
@@ -50,9 +51,8 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
     public ComponentName startService(Intent intent, String resolvedType, boolean requireForeground, int userId) {
         UserSpace userSpace = getOrCreateSpaceLocked(userId);
         synchronized (userSpace.mActiveServices) {
-            userSpace.mActiveServices.startService(intent, resolvedType, requireForeground, userId);
+            return userSpace.mActiveServices.startService(intent, resolvedType, requireForeground, userId);
         }
-        return null;
     }
 
     @Override
@@ -168,16 +168,22 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
 
     @Override
     public RunningAppProcessInfo getRunningAppProcesses(String callerPackage, int userId) throws RemoteException {
+        RunningAppProcessInfo appProcessInfo = new RunningAppProcessInfo();
         ActivityManager manager = (ActivityManager)
                 BlackBoxCore.getContext().getSystemService(Context.ACTIVITY_SERVICE);
+        if (manager == null) {
+            return appProcessInfo;
+        }
         List<ActivityManager.RunningAppProcessInfo> runningAppProcesses = manager.getRunningAppProcesses();
+        if (runningAppProcesses == null) {
+            return appProcessInfo;
+        }
         Map<Integer, ActivityManager.RunningAppProcessInfo> runningProcessMap = new HashMap<>();
         for (ActivityManager.RunningAppProcessInfo runningProcess : runningAppProcesses) {
             runningProcessMap.put(runningProcess.pid, runningProcess);
         }
         List<ProcessRecord> packageProcessAsUser = BProcessManagerService.get().getPackageProcessAsUser(callerPackage, userId);
 
-        RunningAppProcessInfo appProcessInfo = new RunningAppProcessInfo();
         for (ProcessRecord processRecord : packageProcessAsUser) {
             ActivityManager.RunningAppProcessInfo runningAppProcessInfo = runningProcessMap.get(processRecord.pid);
             if (runningAppProcessInfo != null) {
@@ -191,7 +197,9 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
     @Override
     public RunningServiceInfo getRunningServices(String callerPackage, int userId) throws RemoteException {
         UserSpace userSpace = getOrCreateSpaceLocked(userId);
-        return userSpace.mActiveServices.getRunningServiceInfo(callerPackage, userId);
+        synchronized (userSpace.mActiveServices) {
+            return userSpace.mActiveServices.getRunningServiceInfo(callerPackage, userId);
+        }
     }
 
     @Override
@@ -350,9 +358,14 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
 
     @Override
     public void startActivity(Intent intent, int userId) {
+        startActivityWithResult(intent, userId);
+    }
+
+    @Override
+    public int startActivityWithResult(Intent intent, int userId) {
         UserSpace userSpace = getOrCreateSpaceLocked(userId);
         synchronized (userSpace.mStack) {
-            userSpace.mStack.startActivityLocked(userId, intent, null, null, null, -1, -1, null);
+            return userSpace.mStack.startActivityLocked(userId, intent, null, null, null, -1, -1, null);
         }
     }
 
@@ -374,12 +387,35 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
 
     private UserSpace getOrCreateSpaceLocked(int userId) {
         synchronized (mUserSpace) {
+            if (!BUserManagerService.get().exists(userId)) {
+                return new UserSpace();
+            }
             UserSpace userSpace = mUserSpace.get(userId);
             if (userSpace != null)
                 return userSpace;
             userSpace = new UserSpace();
             mUserSpace.put(userId, userSpace);
             return userSpace;
+        }
+    }
+
+    public void removeUserSpace(int userId) {
+        UserSpace userSpace;
+        synchronized (mUserSpace) {
+            userSpace = mUserSpace.remove(userId);
+        }
+        if (userSpace == null) {
+            return;
+        }
+
+        synchronized (userSpace.mStack) {
+            userSpace.mStack.removeUser(userId);
+        }
+        synchronized (userSpace.mActiveServices) {
+            userSpace.mActiveServices.clear();
+        }
+        synchronized (userSpace.mIntentSenderRecords) {
+            userSpace.mIntentSenderRecords.clear();
         }
     }
 

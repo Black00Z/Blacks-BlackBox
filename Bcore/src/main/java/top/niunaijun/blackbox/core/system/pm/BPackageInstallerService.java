@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import top.niunaijun.blackbox.core.system.ISystemService;
+import top.niunaijun.blackbox.core.system.user.BUserHandle;
 import top.niunaijun.blackbox.core.system.pm.installer.CopyExecutor;
 import top.niunaijun.blackbox.core.system.pm.installer.CreatePackageExecutor;
 import top.niunaijun.blackbox.core.system.pm.installer.CreateUserExecutor;
@@ -25,9 +26,14 @@ public class BPackageInstallerService extends IBPackageInstallerService.Stub imp
 
     @Override
     public int installPackageAsUser(BPackageSettings ps, int userId) {
+        if (ps == null || ps.pkg == null || ps.installOption == null
+                || (userId < 0 && userId != BUserHandle.USER_ALL)) {
+            return -1;
+        }
         List<Executor> executors = new ArrayList<>();
-        
-        executors.add(new CreateUserExecutor());
+        if (userId != BUserHandle.USER_ALL) {
+            executors.add(new CreateUserExecutor());
+        }
         
         executors.add(new CreatePackageExecutor());
         
@@ -45,13 +51,14 @@ public class BPackageInstallerService extends IBPackageInstallerService.Stub imp
 
     @Override
     public int uninstallPackageAsUser(BPackageSettings ps, boolean removeApp, int userId) {
+        if (ps == null || ps.pkg == null || userId < 0) {
+            return -1;
+        }
         List<Executor> executors = new ArrayList<>();
+        executors.add(new RemoveUserExecutor());
         if (removeApp) {
-            
             executors.add(new RemoveAppExecutor());
         }
-        
-        executors.add(new RemoveUserExecutor());
         InstallOption option = ps.installOption;
         for (Executor executor : executors) {
             int exec = executor.exec(ps, option, userId);
@@ -63,8 +70,18 @@ public class BPackageInstallerService extends IBPackageInstallerService.Stub imp
         return 0;
     }
 
+    public int removePackageFiles(BPackageSettings ps) {
+        if (ps == null || ps.pkg == null) {
+            return -1;
+        }
+        return new RemoveAppExecutor().exec(ps, ps.installOption, -1);
+    }
+
     @Override
     public int clearPackage(BPackageSettings ps, int userId) {
+        if (ps == null || ps.pkg == null || userId < 0) {
+            return -1;
+        }
         List<Executor> executors = new ArrayList<>();
         
         executors.add(new RemoveUserExecutor());
@@ -83,17 +100,8 @@ public class BPackageInstallerService extends IBPackageInstallerService.Stub imp
 
     @Override
     public int updatePackage(BPackageSettings ps) {
-        List<Executor> executors = new ArrayList<>();
-        executors.add(new CreatePackageExecutor());
-        executors.add(new CopyExecutor());
-        InstallOption option = ps.installOption;
-        for (Executor executor : executors) {
-            int exec = executor.exec(ps, option, -1);
-            if (exec != 0) {
-                return exec;
-            }
-        }
-        return 0;
+        Slog.d(TAG, "updatePackage is disabled; use BPackageManagerService's transactional install/update path");
+        return -1;
     }
 
     @Override

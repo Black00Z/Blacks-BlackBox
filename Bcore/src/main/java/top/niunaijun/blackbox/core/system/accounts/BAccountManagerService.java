@@ -137,8 +137,15 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                 return;
             synchronized (mUserAccountsMap) {
                 mUserAccountsMap.clear();
-                for (Integer key : accountsMap.keySet()) {
-                    mUserAccountsMap.put(key, accountsMap.get(key));
+                for (Map.Entry<Integer, BUserAccounts> entry : accountsMap.entrySet()) {
+                    Integer userId = entry.getKey();
+                    BUserAccounts accounts = entry.getValue();
+                    if (userId == null || accounts == null) {
+                        continue;
+                    }
+                    // The map key is authoritative for older files where userId was not set.
+                    accounts.userId = userId;
+                    mUserAccountsMap.put(userId, accounts);
                 }
             }
         } catch (Exception e) {
@@ -149,26 +156,33 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         }
     }
 
-    private void saveAllAccounts() {
+    private boolean saveAllAccounts() {
         synchronized (mUserAccountsMap) {
             Parcel parcel = Parcel.obtain();
             AtomicFile atomicFile = new AtomicFile(BEnvironment.getAccountsConf());
             FileOutputStream fileOutputStream = null;
+            boolean success = false;
             try {
                 parcel.writeMap(mUserAccountsMap);
-                try {
-                    fileOutputStream = atomicFile.startWrite();
-                    BzFileUtils.writeParcelToOutput(parcel, fileOutputStream);
-                    atomicFile.finishWrite(fileOutputStream);
-                } catch (IOException e) {
-                    e.printStackTrace();
-                    atomicFile.failWrite(fileOutputStream);
-                } finally {
-                    CloseUtils.close(fileOutputStream);
+                fileOutputStream = atomicFile.startWrite();
+                BzFileUtils.writeParcelToOutput(parcel, fileOutputStream);
+                atomicFile.finishWrite(fileOutputStream);
+                fileOutputStream = null;
+                success = true;
+            } catch (IOException e) {
+                e.printStackTrace();
+                if (fileOutputStream != null) {
+                    try {
+                        atomicFile.failWrite(fileOutputStream);
+                    } catch (RuntimeException failError) {
+                        e.addSuppressed(failError);
+                    }
                 }
             } finally {
+                CloseUtils.close(fileOutputStream);
                 parcel.recycle();
             }
+            return success;
         }
     }
 
@@ -199,15 +213,10 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
     @Override
     public AuthenticatorDescription[] getAuthenticatorTypes(int userId) throws RemoteException {
-        
-        BUserAccounts userAccounts = getUserAccounts(userId);
         List<AuthenticatorDescription> authenticatorDescriptions = new ArrayList<>();
-        synchronized (userAccounts.lock) {
-            for (BAccount account : userAccounts.accounts) {
-                AuthenticatorInfo authenticatorInfo = mAuthenticatorCache.authenticators.get(account.account.type);
-                if (authenticatorInfo != null) {
-                    authenticatorDescriptions.add(authenticatorInfo.desc);
-                }
+        synchronized (mAuthenticatorCache.authenticators) {
+            for (AuthenticatorInfo authenticatorInfo : mAuthenticatorCache.authenticators.values()) {
+                authenticatorDescriptions.add(authenticatorInfo.desc);
             }
         }
         return authenticatorDescriptions.toArray(new AuthenticatorDescription[]{});
@@ -282,10 +291,24 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                 new IAccountManagerResponse.Stub() {
                     @Override
                     public void onResult(Bundle value) throws RemoteException {
-                        Parcelable[] parcelables = value.getParcelableArray(
-                                AccountManager.KEY_ACCOUNTS);
+                        if (value == null) {
+                            response.onError(AccountManager.ERROR_CODE_INVALID_RESPONSE,
+                                    "null bundle returned");
+                            return;
+                        }
+                        Parcelable[] parcelables = value.getParcelableArray(AccountManager.KEY_ACCOUNTS);
+                        if (parcelables == null) {
+                            response.onError(AccountManager.ERROR_CODE_INVALID_RESPONSE,
+                                    "account list missing from response");
+                            return;
+                        }
                         Account[] accounts = new Account[parcelables.length];
                         for (int i = 0; i < parcelables.length; i++) {
+                            if (!(parcelables[i] instanceof Account)) {
+                                response.onError(AccountManager.ERROR_CODE_INVALID_RESPONSE,
+                                        "invalid account in response");
+                                return;
+                            }
                             accounts[i] = (Account) parcelables[i];
                         }
                         handleGetAccountsResult(
@@ -295,7 +318,7 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                     @Override
                     public void onError(int errorCode, String errorMessage)
                             throws RemoteException {
-                        
+                        response.onError(errorCode, errorMessage);
                     }
                 };
         new GetAccountsByTypeAndFeatureSession(
@@ -414,17 +437,28 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
     @Override
     public void invalidateAuthToken(String accountType, String authToken, int userId) throws RemoteException {
+        if (authToken == null) {
+            return;
+        }
         BUserAccounts accounts = getUserAccounts(userId);
         synchronized (accounts.lock) {
             boolean changed = false;
             for (BAccount account : accounts.accounts) {
                 if (account.account.type.equals(accountType)) {
-                    account.accountUserData.values().remove(authToken);
-                    changed = true;
+                    Iterator<Map.Entry<String, String>> tokens = account.authTokens.entrySet().iterator();
+                    while (tokens.hasNext()) {
+                        if (authToken.equals(tokens.next().getValue())) {
+                            tokens.remove();
+                            changed = true;
+                        }
+                    }
                 }
             }
             if (changed) {
-                saveAllAccounts();
+                if (!saveAllAccounts()) {
+                    Slog.w(TAG, "Could not persist invalidated auth token for account type "
+                            + accountType + " user " + userId);
+                }
             }
         }
 
@@ -432,7 +466,8 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
             Iterator<TokenCache> iterator = mTokenCaches.iterator();
             while (iterator.hasNext()) {
                 TokenCache next = iterator.next();
-                if (next.account.type.equals(accountType) && next.userId == userId && next.authToken.equals(authToken)) {
+                if (next.account.type.equals(accountType) && next.userId == userId
+                        && Objects.equals(next.authToken, authToken)) {
                     iterator.remove();
                 }
             }
@@ -460,8 +495,25 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         if (accounts == null)
             return;
         synchronized (accounts.lock) {
-            accounts.getAuthToken(account).put(authTokenType, authToken);
-            saveAllAccounts();
+            BAccount bAccount = accounts.getAccount(account);
+            if (bAccount == null) {
+                return;
+            }
+            boolean hadPreviousValue = bAccount.authTokens.containsKey(authTokenType);
+            String previousValue = bAccount.authTokens.put(authTokenType, authToken);
+            boolean saved;
+            try {
+                saved = saveAllAccounts();
+            } catch (RuntimeException error) {
+                restoreAccountMapValue(bAccount.authTokens, authTokenType,
+                        hadPreviousValue, previousValue);
+                throw error;
+            }
+            if (!saved) {
+                restoreAccountMapValue(bAccount.authTokens, authTokenType,
+                        hadPreviousValue, previousValue);
+                Slog.w(TAG, "Could not persist auth token for account " + account);
+            }
         }
     }
 
@@ -473,9 +525,27 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
             return;
         synchronized (accounts.lock) {
             BAccount bAccount = accounts.getAccount(account);
+            if (bAccount == null) {
+                return;
+            }
+            String previousPassword = bAccount.password;
+            HashMap<String, String> previousTokens = new HashMap<>(bAccount.authTokens);
             bAccount.password = password;
             bAccount.authTokens.clear();
-            saveAllAccounts();
+            boolean saved;
+            try {
+                saved = saveAllAccounts();
+            } catch (RuntimeException error) {
+                bAccount.password = previousPassword;
+                bAccount.authTokens.putAll(previousTokens);
+                throw error;
+            }
+            if (!saved) {
+                bAccount.password = previousPassword;
+                bAccount.authTokens.putAll(previousTokens);
+                Slog.w(TAG, "Could not persist password for account " + account);
+                return;
+            }
         }
         synchronized (mTokenCaches) {
             Iterator<TokenCache> iterator = mTokenCaches.iterator();
@@ -502,8 +572,25 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         if (accounts == null)
             return;
         synchronized (accounts.lock) {
-            accounts.getAccountUserData(account).put(key, value);
-            saveAllAccounts();
+            BAccount bAccount = accounts.getAccount(account);
+            if (bAccount == null) {
+                return;
+            }
+            boolean hadPreviousValue = bAccount.accountUserData.containsKey(key);
+            String previousValue = bAccount.accountUserData.put(key, value);
+            boolean saved;
+            try {
+                saved = saveAllAccounts();
+            } catch (RuntimeException error) {
+                restoreAccountMapValue(bAccount.accountUserData, key,
+                        hadPreviousValue, previousValue);
+                throw error;
+            }
+            if (!saved) {
+                restoreAccountMapValue(bAccount.accountUserData, key,
+                        hadPreviousValue, previousValue);
+                Slog.w(TAG, "Could not persist user data for account " + account);
+            }
         }
     }
 
@@ -531,7 +618,7 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
             return;
         }
         final BUserAccounts accounts = getUserAccounts(userId);
-        AuthenticatorInfo authenticatorInfo = mAuthenticatorCache.authenticators.get(account.type);
+        AuthenticatorInfo authenticatorInfo = getAuthenticatorInfo(account.type);
 
         final boolean customTokens =
                 authenticatorInfo != null && authenticatorInfo.desc.customTokens;
@@ -686,31 +773,52 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
     @Override
     public void addAccountAsUser(IAccountManagerResponse response, String accountType, String authTokenType, String[] requiredFeatures, boolean expectActivityLaunch, Bundle options, int userId) throws RemoteException {
-        
+        if (response == null) throw new IllegalArgumentException("response is null");
+        if (accountType == null) throw new IllegalArgumentException("accountType is null");
+
+        final Bundle accountOptions = options == null ? new Bundle() : options;
+        BUserAccounts accounts = getUserAccounts(userId);
+        new Session(accounts, response, accountType, expectActivityLaunch,
+                true, null, false, true) {
+            @Override
+            public void run() throws RemoteException {
+                mAuthenticator.addAccount(this, mAccountType, authTokenType,
+                        requiredFeatures, accountOptions);
+            }
+
+            @Override
+            protected String toDebugString(long now) {
+                return super.toDebugString(now) + ", addAccountAsUser"
+                        + ", accountType " + accountType
+                        + ", requiredFeatures " + Arrays.toString(requiredFeatures);
+            }
+        }.bind();
     }
 
     @Override
     public void updateCredentials(IAccountManagerResponse response, Account account, String authTokenType, boolean expectActivityLaunch, Bundle loginOptions, int userId) throws RemoteException {
         if (response == null) throw new IllegalArgumentException("response is null");
         if (account == null) throw new IllegalArgumentException("account is null");
-        long identityToken = clearCallingIdentity();
-        BUserAccounts accounts = getUserAccounts(userId);
-        new Session(accounts, response, account.type, expectActivityLaunch,
-                true , account.name,
-                false , true ) {
-            @Override
-            public void run() throws RemoteException {
-                mAuthenticator.updateCredentials(this, account, authTokenType, loginOptions);
-            }
-            @Override
-            protected String toDebugString(long now) {
-                if (loginOptions != null) loginOptions.keySet();
-                return super.toDebugString(now) + ", updateCredentials"
-                        + ", " + account.toString()
-                        + ", authTokenType " + authTokenType
-                        + ", loginOptions " + loginOptions;
-            }
-        }.bind();
+        long identityToken = Binder.clearCallingIdentity();
+        try {
+            BUserAccounts accounts = getUserAccounts(userId);
+            new Session(accounts, response, account.type, expectActivityLaunch,
+                    true, account.name, false, true) {
+                @Override
+                public void run() throws RemoteException {
+                    mAuthenticator.updateCredentials(this, account, authTokenType, loginOptions);
+                }
+                @Override
+                protected String toDebugString(long now) {
+                    return super.toDebugString(now) + ", updateCredentials"
+                            + ", " + account
+                            + ", authTokenType " + authTokenType
+                            + ", loginOptions " + loginOptions;
+                }
+            }.bind();
+        } finally {
+            Binder.restoreCallingIdentity(identityToken);
+        }
     }
 
     @Override
@@ -736,7 +844,28 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
     @Override
     public void confirmCredentialsAsUser(IAccountManagerResponse response, Account account, Bundle options, boolean expectActivityLaunch, int userId) throws RemoteException {
-        
+        if (response == null) throw new IllegalArgumentException("response is null");
+        if (account == null) throw new IllegalArgumentException("account is null");
+
+        long identityToken = Binder.clearCallingIdentity();
+        try {
+            BUserAccounts accounts = getUserAccounts(userId);
+            new Session(accounts, response, account.type, expectActivityLaunch,
+                    true, account.name, false, true) {
+                @Override
+                public void run() throws RemoteException {
+                    mAuthenticator.confirmCredentials(this, account, options);
+                }
+
+                @Override
+                protected String toDebugString(long now) {
+                    return super.toDebugString(now) + ", confirmCredentials"
+                            + ", account " + account;
+                }
+            }.bind();
+        } finally {
+            Binder.restoreCallingIdentity(identityToken);
+        }
     }
 
     @Override
@@ -787,7 +916,13 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
     @Override
     public Map getPackagesAndVisibilityForAccount(Account account, int userId) throws RemoteException {
-        return new HashMap<>();
+        if (account == null) {
+            throw new IllegalArgumentException("account cannot be null");
+        }
+        BUserAccounts accounts = getUserAccounts(userId);
+        synchronized (accounts.lock) {
+            return new HashMap<>(accounts.getVisibility(account));
+        }
     }
 
     protected void saveCachedToken(BUserAccounts accounts,
@@ -810,8 +945,14 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         if (accounts == null)
             return;
         synchronized (accounts.lock) {
-            accounts.getAuthToken(account).put(authTokenType, authToken);
-            saveAllAccounts();
+            BAccount bAccount = accounts.getAccount(account);
+            if (bAccount == null) {
+                return;
+            }
+            bAccount.authTokens.put(authTokenType, authToken);
+            if (!saveAllAccounts()) {
+                Slog.w(TAG, "Could not persist returned auth token for account " + account);
+            }
         }
     }
 
@@ -916,7 +1057,27 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         BUserAccounts userAccounts = getUserAccounts(userId);
         if (userAccounts == null)
             return false;
-        return setAccountVisibility(account, packageName, newVisibility, userAccounts);
+        synchronized (userAccounts.lock) {
+            BAccount bAccount = userAccounts.getAccount(account);
+            if (bAccount == null) {
+                return false;
+            }
+
+            boolean hadPreviousValue = bAccount.visibility.containsKey(packageName);
+            Integer previousValue = bAccount.visibility.put(packageName, newVisibility);
+            boolean saved;
+            try {
+                saved = saveAllAccounts();
+            } catch (RuntimeException error) {
+                restoreAccountVisibility(bAccount, packageName, hadPreviousValue, previousValue);
+                throw error;
+            }
+            if (!saved) {
+                restoreAccountVisibility(bAccount, packageName, hadPreviousValue, previousValue);
+                return false;
+            }
+            return true;
+        }
     }
 
     @Override
@@ -949,7 +1110,7 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         BUserAccounts userAccounts = getUserAccounts(userId);
         synchronized (userAccounts.lock) {
             for (BAccount account : userAccounts.accounts) {
-                if (account.account.type.equals(accountType)) {
+                if (accountType == null || account.account.type.equals(accountType)) {
                     Integer integer = userAccounts.getVisibility(account.account).get(packageName);
                     if (integer != null)
                         hashMap.put(account.account, integer);
@@ -971,6 +1132,9 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
     private boolean addAccountInternal(BUserAccounts accounts, Account account, String password,
                                        Bundle extras, Map<String, Integer> packageToVisibility) {
+        if (account == null) {
+            throw new IllegalArgumentException("account cannot be null");
+        }
         if (accounts == null) {
             accounts = new BUserAccounts();
         }
@@ -996,9 +1160,18 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                             accounts);
                 }
             }
+
+            try {
+                if (saveAllAccounts()) {
+                    return true;
+                }
+            } catch (RuntimeException error) {
+                accounts.accounts.remove(bAccount);
+                throw error;
+            }
+            accounts.accounts.remove(bAccount);
+            return false;
         }
-        saveAllAccounts();
-        return true;
     }
 
     private boolean setAccountVisibility(Account account, String packageName, int newVisibility, BUserAccounts accounts) {
@@ -1009,6 +1182,24 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
             bAccount.visibility.put(packageName, newVisibility);
             return true;
+        }
+    }
+
+    private void restoreAccountVisibility(BAccount account, String packageName,
+                                          boolean hadPreviousValue, Integer previousValue) {
+        if (hadPreviousValue) {
+            account.visibility.put(packageName, previousValue);
+        } else {
+            account.visibility.remove(packageName);
+        }
+    }
+
+    private static void restoreAccountMapValue(Map<String, String> values, String key,
+                                               boolean hadPreviousValue, String previousValue) {
+        if (hadPreviousValue) {
+            values.put(key, previousValue);
+        } else {
+            values.remove(key);
         }
     }
 
@@ -1161,29 +1352,92 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
             BUserAccounts bUserAccounts = mUserAccountsMap.get(userId);
             if (bUserAccounts == null) {
                 bUserAccounts = new BUserAccounts();
+                bUserAccounts.userId = userId;
                 mUserAccountsMap.put(userId, bUserAccounts);
             }
-            return mUserAccountsMap.get(userId);
+            return bUserAccounts;
         }
     }
 
-    private boolean isAccountPresentForCaller(String accountName, String accountType, int userId) {
-        BUserAccounts userAccounts = getUserAccounts(userId);
-        if (userAccounts != null) {
-            BAccount account = userAccounts.getAccount(new Account(accountName, accountType));
-            return account != null;
+    public void removeUser(int userId) {
+        synchronized (mUserAccountsMap) {
+            BUserAccounts removedAccounts = mUserAccountsMap.remove(userId);
+            if (removedAccounts != null) {
+                boolean saved;
+                try {
+                    saved = saveAllAccounts();
+                } catch (RuntimeException error) {
+                    mUserAccountsMap.put(userId, removedAccounts);
+                    throw error;
+                }
+                if (!saved) {
+                    mUserAccountsMap.put(userId, removedAccounts);
+                    throw new IllegalStateException("Could not persist account removal for user " + userId);
+                }
+            }
         }
-        return false;
+
+        synchronized (mTokenCaches) {
+            Iterator<TokenCache> iterator = mTokenCaches.iterator();
+            while (iterator.hasNext()) {
+                if (iterator.next().userId == userId) {
+                    iterator.remove();
+                }
+            }
+        }
+
+        ArrayList<Session> sessionsToClose = new ArrayList<>();
+        synchronized (mSessions) {
+            for (Session session : mSessions.values()) {
+                if (session.mAccounts.userId == userId) {
+                    sessionsToClose.add(session);
+                }
+            }
+        }
+        for (Session session : sessionsToClose) {
+            try {
+                session.onError(AccountManager.ERROR_CODE_REMOTE_EXCEPTION, "User was deleted");
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Could not notify account session for deleted user " + userId, error);
+            } finally {
+                try {
+                    session.close();
+                } catch (RuntimeException error) {
+                    Log.w(TAG, "Could not close account session for deleted user " + userId, error);
+                }
+            }
+        }
     }
 
     private boolean removeAccountInternal(BUserAccounts accounts, Account account) {
+        BAccount removedAccount;
         synchronized (accounts.lock) {
-            boolean del = accounts.delAccount(account);
-            if (del) {
-                saveAllAccounts();
+            removedAccount = accounts.getAccount(account);
+            if (removedAccount == null) {
+                return false;
             }
-            return del;
+            int accountIndex = accounts.accounts.indexOf(removedAccount);
+            accounts.accounts.remove(accountIndex);
+            try {
+                if (!saveAllAccounts()) {
+                    accounts.accounts.add(accountIndex, removedAccount);
+                    return false;
+                }
+            } catch (RuntimeException error) {
+                accounts.accounts.add(accountIndex, removedAccount);
+                throw error;
+            }
         }
+        synchronized (mTokenCaches) {
+            Iterator<TokenCache> iterator = mTokenCaches.iterator();
+            while (iterator.hasNext()) {
+                TokenCache next = iterator.next();
+                if (next.userId == accounts.userId && next.account.equals(account)) {
+                    iterator.remove();
+                }
+            }
+        }
+        return true;
     }
 
     private class RemoveAccountSession extends Session {
@@ -1212,8 +1466,19 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
             if (result != null && result.containsKey(AccountManager.KEY_BOOLEAN_RESULT)
                     && !result.containsKey(AccountManager.KEY_INTENT)) {
                 final boolean removalAllowed = result.getBoolean(AccountManager.KEY_BOOLEAN_RESULT);
+                Bundle responseResult = result;
                 if (removalAllowed) {
-                    removeAccountInternal(mAccounts, mAccount);
+                    boolean removed;
+                    try {
+                        removed = removeAccountInternal(mAccounts, mAccount);
+                    } catch (RuntimeException error) {
+                        Slog.e(TAG, "Could not persist removal for account " + mAccount, error);
+                        removed = false;
+                    }
+                    if (!removed) {
+                        responseResult = new Bundle(result);
+                        responseResult.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, false);
+                    }
                 }
                 IAccountManagerResponse response = getResponseAndClose();
                 if (response != null) {
@@ -1222,11 +1487,12 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                                 + response);
                     }
                     try {
-                        response.onResult(result);
+                        response.onResult(responseResult);
                     } catch (RemoteException e) {
                         Slog.e(TAG, "Error calling onResult()", e);
                     }
                 }
+                result = responseResult;
             }
             super.onResult(result);
         }
@@ -1374,14 +1640,34 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
     }
 
     public void loadAuthenticatorCache(String packageName) {
-        mAuthenticatorCache.authenticators.clear();
         Intent intent = new Intent(AccountManager.ACTION_AUTHENTICATOR_INTENT);
         if (packageName != null) {
             intent.setPackage(packageName);
         }
+        Map<String, AuthenticatorInfo> updatedAuthenticators = new HashMap<>();
         generateServicesMap(
                 mPms.queryIntentServices(intent, PackageManager.GET_META_DATA, BUserHandle.USER_ALL),
-                mAuthenticatorCache.authenticators, new RegisteredServicesParser());
+                updatedAuthenticators, new RegisteredServicesParser());
+        synchronized (mAuthenticatorCache.authenticators) {
+            if (packageName == null) {
+                mAuthenticatorCache.authenticators.clear();
+            } else {
+                Iterator<Map.Entry<String, AuthenticatorInfo>> iterator =
+                        mAuthenticatorCache.authenticators.entrySet().iterator();
+                while (iterator.hasNext()) {
+                    if (packageName.equals(iterator.next().getValue().serviceInfo.packageName)) {
+                        iterator.remove();
+                    }
+                }
+            }
+            mAuthenticatorCache.authenticators.putAll(updatedAuthenticators);
+        }
+    }
+
+    private AuthenticatorInfo getAuthenticatorInfo(String accountType) {
+        synchronized (mAuthenticatorCache.authenticators) {
+            return mAuthenticatorCache.authenticators.get(accountType);
+        }
     }
 
     private void generateServicesMap(List<ResolveInfo> services, Map<String, AuthenticatorInfo> map,
@@ -1623,17 +1909,31 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                 boolean needUpdate = mUpdateLastAuthenticatedTime
                         && (isSuccessfulConfirmCreds || isSuccessfulUpdateCredsOrAddAccount);
                 if (needUpdate || mAuthDetailsRequired) {
-                    boolean accountPresent = isAccountPresentForCaller(mAccountName, mAccountType, mAccounts.userId);
-                    if (needUpdate && accountPresent) {
-                        updateLastAuthenticatedTime(mAccounts, new Account(mAccountName, mAccountType));
+                    String accountName = mAccountName;
+                    String accountType = mAccountType;
+                    if (TextUtils.isEmpty(accountName)
+                            && result.containsKey(AccountManager.KEY_ACCOUNT_NAME)
+                            && result.containsKey(AccountManager.KEY_ACCOUNT_TYPE)) {
+                        accountName = result.getString(AccountManager.KEY_ACCOUNT_NAME);
+                        accountType = result.getString(AccountManager.KEY_ACCOUNT_TYPE);
+                    }
+                    Account account = !TextUtils.isEmpty(accountName)
+                            && !TextUtils.isEmpty(accountType)
+                            ? new Account(accountName, accountType) : null;
+                    long lastAuthenticatedTime = -1;
+                    if (account != null) {
+                        synchronized (mAccounts.lock) {
+                            BAccount storedAccount = mAccounts.getAccount(account);
+                            if (storedAccount != null) {
+                                if (needUpdate) {
+                                    mAccounts.updateLastAuthenticatedTime(account);
+                                }
+                                lastAuthenticatedTime = mAccounts
+                                        .findAccountLastAuthenticatedTime(account);
+                            }
+                        }
                     }
                     if (mAuthDetailsRequired) {
-                        long lastAuthenticatedTime = -1;
-                        if (accountPresent) {
-                            lastAuthenticatedTime = mAccounts
-                                    .findAccountLastAuthenticatedTime(
-                                            new Account(mAccountName, mAccountType));
-                        }
                         result.putLong(AccountManager.KEY_LAST_AUTHENTICATED_TIME,
                                 lastAuthenticatedTime);
                     }
@@ -1731,7 +2031,7 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
         
         private boolean bindToAuthenticator(String authenticatorType) {
-            AuthenticatorInfo authenticatorInfo = mAuthenticatorCache.authenticators.get(authenticatorType);
+            AuthenticatorInfo authenticatorInfo = getAuthenticatorInfo(authenticatorType);
             if (authenticatorInfo == null) {
                 if (Log.isLoggable(TAG, Log.VERBOSE)) {
                     Log.v(TAG, "there is no authenticator for " + authenticatorType
@@ -1793,8 +2093,29 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
 
     private boolean updateLastAuthenticatedTime(BUserAccounts userAccounts, Account account) {
-        userAccounts.updateLastAuthenticatedTime(account);
-        return true;
+        if (userAccounts == null || account == null) {
+            return false;
+        }
+        synchronized (userAccounts.lock) {
+            BAccount bAccount = userAccounts.getAccount(account);
+            if (bAccount == null) {
+                return false;
+            }
+            long previousTime = bAccount.updateLastAuthenticatedTime;
+            userAccounts.updateLastAuthenticatedTime(account);
+            try {
+                if (saveAllAccounts()) {
+                    return true;
+                }
+            } catch (RuntimeException error) {
+                bAccount.updateLastAuthenticatedTime = previousTime;
+                Slog.w(TAG, "Could not persist authentication time for account " + account, error);
+                return false;
+            }
+            bAccount.updateLastAuthenticatedTime = previousTime;
+            Slog.w(TAG, "Could not persist authentication time for account " + account);
+            return false;
+        }
     }
 
     private String getCallingPackageName() {

@@ -10,7 +10,6 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.channels.FileChannel;
 import java.util.HashMap;
@@ -23,6 +22,7 @@ import top.niunaijun.blackbox.fake.service.ClassLoaderProxy;
 public class NativeCrashPrevention {
     private static final String TAG = "NativeCrashPrevention";
     private static boolean sIsInitialized = false;
+    private static volatile Thread.UncaughtExceptionHandler sPreviousUncaughtHandler;
     
     
     private static final Map<String, PreventionResult> sPreventionCache = new HashMap<>();
@@ -93,6 +93,7 @@ public class NativeCrashPrevention {
             Slog.d(TAG, "Signal handlers prepared (requires native implementation)");
             
             
+            sPreviousUncaughtHandler = Thread.getDefaultUncaughtExceptionHandler();
             Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
                 @Override
                 public void uncaughtException(Thread thread, Throwable throwable) {
@@ -439,15 +440,7 @@ public class NativeCrashPrevention {
     
     
     private static Thread.UncaughtExceptionHandler getOriginalExceptionHandler() {
-        try {
-            
-            Field handlerField = Thread.class.getDeclaredField("defaultUncaughtExceptionHandler");
-            handlerField.setAccessible(true);
-            return (Thread.UncaughtExceptionHandler) handlerField.get(null);
-        } catch (Exception e) {
-            Slog.w(TAG, "Could not get original exception handler: " + e.getMessage());
-            return null;
-        }
+        return sPreviousUncaughtHandler;
     }
     
     

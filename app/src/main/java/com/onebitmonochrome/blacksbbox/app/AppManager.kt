@@ -3,7 +3,9 @@ package com.onebitmonochrome.blacksbbox.app
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import com.onebitmonochrome.blacksbbox.backup.AppPackageRestorer
 import com.onebitmonochrome.blacksbbox.view.main.BlackBoxLoader
+import top.niunaijun.blackbox.BlackBoxCore
 
 
 object AppManager {
@@ -53,6 +55,13 @@ object AppManager {
     fun doOnCreate(context: Context) {
         try {
             mBlackBoxLoader.doOnCreate(context)
+            BlackBoxCore.get().addServiceAvailableCallback {
+                try {
+                    AppPackageRestorer.recoverPending(context.applicationContext)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Could not recover an interrupted app-data restore", e)
+                }
+            }
             initThirdService(context)
         } catch (e: Exception) {
             Log.e(TAG, "Error in doOnCreate: ${e.message}")

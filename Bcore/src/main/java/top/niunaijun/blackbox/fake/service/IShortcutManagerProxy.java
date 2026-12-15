@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ShortcutInfo;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 
@@ -74,7 +75,7 @@ public class IShortcutManagerProxy extends BinderInvocationStub {
     public static class SetDynamicShortcuts extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return true;
+            return completedShortcutOperation(method, true);
         }
     }
 
@@ -82,8 +83,31 @@ public class IShortcutManagerProxy extends BinderInvocationStub {
     public static class AddDynamicShortcuts extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return true;
+            return completedShortcutOperation(method, true);
         }
+    }
+
+    /**
+     * Android 12 changed the hidden shortcut service methods to return
+     * AndroidFuture<Boolean>. Returning a Boolean directly (as older releases
+     * did) makes ShortcutManager throw a ClassCastException in apps such as
+     * Chromium. Keep the no-op behavior while matching the runtime's declared
+     * return type.
+     */
+    private static Object completedShortcutOperation(Method method, boolean result) throws Throwable {
+        Class<?> returnType = method.getReturnType();
+        if (returnType == boolean.class || returnType == Boolean.class) {
+            return result;
+        }
+        if (returnType == void.class || returnType == Void.class) {
+            return null;
+        }
+
+        Constructor<?> constructor = returnType.getConstructor();
+        Object future = constructor.newInstance();
+        Method complete = returnType.getMethod("complete", Object.class);
+        complete.invoke(future, result);
+        return future;
     }
 
     @ProxyMethod("createShortcutResultIntent")

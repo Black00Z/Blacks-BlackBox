@@ -25,7 +25,7 @@ class BlackBoxGalleryActivity : LoadingActivity() {
     private val userId by lazy { currentUserID() }
     private val previewLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            loadMedia(forceRescan = true)
+            loadMedia(forceRescan = false)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -41,7 +41,7 @@ class BlackBoxGalleryActivity : LoadingActivity() {
                 toast(R.string.blackbox_gallery_open_guest_failed)
             }
         }
-        loadMedia(forceRescan = true)
+        loadMedia(forceRescan = false)
     }
 
     override fun onResume() {

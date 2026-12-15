@@ -3,13 +3,29 @@ plugins {
     alias(libs.plugins.jetbrains.kotlin.android)
 }
 
+def blackboxDevtest = providers.gradleProperty("blackboxDevtest").getOrElse("false").toBoolean()
+def releaseSigningProperties = new Properties()
+def releaseSigningPropertiesFile = rootProject.file("keystore.properties")
+if (releaseSigningPropertiesFile.isFile()) {
+    releaseSigningPropertiesFile.withInputStream { releaseSigningProperties.load(it) }
+}
+def releaseStoreFilePath = releaseSigningProperties.getProperty("storeFile")
+def releaseStorePassword = releaseSigningProperties.getProperty("storePassword")
+def releaseKeyAlias = releaseSigningProperties.getProperty("keyAlias")
+def releaseKeyPassword = releaseSigningProperties.getProperty("keyPassword")
+def releaseSigningConfigured = [releaseStoreFilePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword]
+        .every { it != null && !it.trim().isEmpty() }
+
 android {
 
     namespace 'com.onebitmonochrome.blacksbbox'
     compileSdk rootProject.ext.compileSdkVersion
-    ndkVersion = "29.0.13846066"
+    ndkVersion = "28.2.13676358"
     defaultConfig {
         applicationId "com.onebitmonochrome.blacksbbox"
+        if (blackboxDevtest) {
+            applicationIdSuffix ".devtest"
+        }
         minSdk rootProject.ext.minSdk
         targetSdk rootProject.ext.targetSdkVersion
         versionCode rootProject.ext.versionCode
@@ -28,9 +44,21 @@ android {
         }
     }
 
+    signingConfigs {
+        if (releaseSigningConfigured) {
+            release {
+                storeFile rootProject.file(releaseStoreFilePath)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
     buildTypes {
         release {
-            signingConfig signingConfigs.debug
+            if (releaseSigningConfigured) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
@@ -54,6 +82,16 @@ android {
     applicationVariants.configureEach { variant ->
         variant.outputs.configureEach { output ->
             output.outputFileName = "BlackBox_${variant.versionName}_${output.baseName}.apk"
+        }
+    }
+}
+
+tasks.configureEach { task ->
+    if (task.name == "assembleRelease" || task.name == "bundleRelease") {
+        task.doFirst {
+            if (!releaseSigningConfigured) {
+                throw new GradleException("Release signing is not configured. Add storeFile, storePassword, keyAlias and keyPassword to keystore.properties.")
+            }
         }
     }
 }

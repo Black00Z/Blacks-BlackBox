@@ -17,6 +17,8 @@ import top.niunaijun.blackbox.BlackBoxCore
 import com.onebitmonochrome.blacksbbox.R
 import com.onebitmonochrome.blacksbbox.app.AppFreezeManager
 import com.onebitmonochrome.blacksbbox.app.AppManager
+import com.onebitmonochrome.blacksbbox.network.adblock.AdBlockDnsVpnService
+import com.onebitmonochrome.blacksbbox.network.adblock.AdBlockPreferences
 import com.onebitmonochrome.blacksbbox.util.toast
 import com.onebitmonochrome.blacksbbox.view.gms.GmsManagerActivity
 import java.io.File
@@ -44,12 +46,29 @@ class SettingFragment : PreferenceFragmentCompat() {
                 }
             }
 
+    private val adBlockVpnPermissionResult =
+            registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                val adBlockPref =
+                        findPreference<SwitchPreferenceCompat>(AdBlockPreferences.KEY_ENABLED)
+                                ?: return@registerForActivityResult
+                if (result.resultCode == android.app.Activity.RESULT_OK) {
+                    AdBlockPreferences.setEnabled(requireContext(), true)
+                    adBlockPref.isChecked = true
+                    AdBlockPreferences.start(requireContext())
+                } else {
+                    AdBlockPreferences.setEnabled(requireContext(), false)
+                    adBlockPref.isChecked = false
+                    toast(R.string.ad_block_dns_permission_denied)
+                }
+            }
+
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         setPreferencesFromResource(R.xml.setting, rootKey)
 
         initGms()
 
         initDarkMode()
+        initAdBlockDns()
 
         initHostSigningFallback()
         initInstantFreezeButton()
@@ -97,6 +116,72 @@ class SettingFragment : PreferenceFragmentCompat() {
 
         initSendLogs()
         initAboutLinks()
+    }
+
+    private fun initAdBlockDns() {
+        val context = requireContext()
+        val preference = findPreference<SwitchPreferenceCompat>(AdBlockPreferences.KEY_ENABLED) ?: return
+        preference.isChecked = AdBlockPreferences.isEnabled(context)
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            AdBlockPreferences.setEnabled(context, false)
+            AdBlockPreferences.stop(context)
+            preference.isChecked = false
+            preference.isEnabled = false
+            preference.summary = getString(R.string.ad_block_dns_android_version_required)
+            return
+        }
+
+        if (preference.isChecked && !AdBlockDnsVpnService.isActive()) {
+            when {
+                AppManager.mBlackBoxLoader.useVpnNetwork() -> {
+                    AdBlockPreferences.setEnabled(context, false)
+                    preference.isChecked = false
+                    toast(R.string.ad_block_dns_legacy_vpn_conflict)
+                }
+                AdBlockPreferences.hasActiveVpn(context) -> {
+                    AdBlockPreferences.setEnabled(context, false)
+                    preference.isChecked = false
+                    toast(R.string.ad_block_dns_vpn_conflict)
+                }
+                VpnService.prepare(context) != null -> {
+                    AdBlockPreferences.setEnabled(context, false)
+                    preference.isChecked = false
+                }
+                else -> AdBlockPreferences.start(context)
+            }
+        }
+
+        preference.setOnPreferenceChangeListener { _, newValue ->
+            if (newValue != true) {
+                AdBlockPreferences.setEnabled(context, false)
+                AdBlockPreferences.stop(context)
+                return@setOnPreferenceChangeListener true
+            }
+
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                toast(R.string.ad_block_dns_android_version_required)
+                return@setOnPreferenceChangeListener false
+            }
+            if (AppManager.mBlackBoxLoader.useVpnNetwork()) {
+                toast(R.string.ad_block_dns_legacy_vpn_conflict)
+                return@setOnPreferenceChangeListener false
+            }
+            if (AdBlockPreferences.hasActiveVpn(context)) {
+                toast(R.string.ad_block_dns_vpn_conflict)
+                return@setOnPreferenceChangeListener false
+            }
+
+            val permissionIntent = VpnService.prepare(context)
+            if (permissionIntent != null) {
+                adBlockVpnPermissionResult.launch(permissionIntent)
+                return@setOnPreferenceChangeListener false
+            }
+
+            AdBlockPreferences.setEnabled(context, true)
+            AdBlockPreferences.start(context)
+            true
+        }
     }
 
     private fun initHostSigningFallback() {

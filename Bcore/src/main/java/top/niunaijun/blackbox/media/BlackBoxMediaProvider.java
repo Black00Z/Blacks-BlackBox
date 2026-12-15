@@ -8,6 +8,10 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 
+import java.io.FileNotFoundException;
+
+import top.niunaijun.blackbox.app.BActivityThread;
+
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
@@ -71,11 +75,13 @@ public class BlackBoxMediaProvider extends ContentProvider {
 
     @Nullable
     @Override
-    public ParcelFileDescriptor openFile(@NonNull Uri uri, @NonNull String mode) {
+    public ParcelFileDescriptor openFile(@NonNull Uri uri, @NonNull String mode) throws FileNotFoundException {
         try {
             return BlackBoxMediaStore.openFile(BlackBoxMediaContract.getUserId(uri), uri, mode);
         } catch (Exception e) {
-            return null;
+            FileNotFoundException fileNotFoundException = new FileNotFoundException(e.getMessage());
+            fileNotFoundException.initCause(e);
+            throw fileNotFoundException;
         }
     }
 
@@ -83,7 +89,7 @@ public class BlackBoxMediaProvider extends ContentProvider {
     @Override
     public Bundle call(@NonNull String method, @Nullable String arg, @Nullable Bundle extras) {
         if (METHOD_RESCAN.equals(method)) {
-            int userId = extras != null ? extras.getInt(EXTRA_USER_ID, 0) : 0;
+            int userId = BActivityThread.getUserId();
             BlackBoxMediaStore.rescanUser(userId);
             Bundle result = new Bundle();
             result.putBoolean("success", true);

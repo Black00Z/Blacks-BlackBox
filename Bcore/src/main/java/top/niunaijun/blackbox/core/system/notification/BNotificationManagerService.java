@@ -255,17 +255,30 @@ public class BNotificationManagerService extends IBNotificationManagerService.St
     @SuppressLint("NewApi")
     public void deletePackageNotification(String packageName, int userId) {
         NotificationRecord notificationRecord = getNotificationRecord(packageName, userId);
+        List<NotificationChannelGroup> groups;
+        synchronized (notificationRecord.mNotificationChannelGroups) {
+            groups = new ArrayList<>(notificationRecord.mNotificationChannelGroups.values());
+        }
+        List<NotificationChannel> channels;
+        synchronized (notificationRecord.mNotificationChannels) {
+            channels = new ArrayList<>(notificationRecord.mNotificationChannels.values());
+        }
+        List<Integer> notificationIds;
+        synchronized (notificationRecord.mIds) {
+            notificationIds = new ArrayList<>(notificationRecord.mIds);
+        }
+
         if (BuildCompat.isOreo()) {
-            for (NotificationChannelGroup value : notificationRecord.mNotificationChannelGroups.values()) {
+            for (NotificationChannelGroup value : groups) {
                 String blackGroupId = getBlackGroupId(value.getId(), userId);
                 mRealNotificationManager.deleteNotificationChannelGroup(blackGroupId);
             }
-            for (NotificationChannel value : notificationRecord.mNotificationChannels.values()) {
+            for (NotificationChannel value : channels) {
                 String blackChannelId = getBlackChannelId(value.getId(), userId);
                 mRealNotificationManager.deleteNotificationChannel(blackChannelId);
             }
         }
-        for (Integer id : notificationRecord.mIds) {
+        for (Integer id : notificationIds) {
             mRealNotificationManager.cancel(id);
         }
         removeNotificationRecord(packageName, userId);

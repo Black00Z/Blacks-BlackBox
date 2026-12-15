@@ -393,6 +393,58 @@ public class BPackageManager extends BlackManager<IBPackageManagerService> {
         }
     }
 
+    public void setApplicationEnabledSetting(String packageName, int newState, int flags, int userId) {
+        try {
+            IBPackageManagerService service = getService();
+            if (service == null) {
+                throw new IllegalStateException("PackageManager service is unavailable");
+            }
+            service.setApplicationEnabledSetting(packageName, newState, flags, userId);
+        } catch (RemoteException e) {
+            crash(e);
+            throw new IllegalStateException("Could not set enabled state for " + packageName, e);
+        }
+    }
+
+    public int getApplicationEnabledSetting(String packageName, int userId) {
+        try {
+            IBPackageManagerService service = getService();
+            if (service == null) {
+                throw new IllegalStateException("PackageManager service is unavailable");
+            }
+            return service.getApplicationEnabledSetting(packageName, userId);
+        } catch (RemoteException e) {
+            crash(e);
+            throw new IllegalStateException("Could not read enabled state for " + packageName, e);
+        }
+    }
+
+    public void setComponentEnabledSetting(ComponentName componentName, int newState, int flags, int userId) {
+        try {
+            IBPackageManagerService service = getService();
+            if (service == null) {
+                throw new IllegalStateException("PackageManager service is unavailable");
+            }
+            service.setComponentEnabledSetting(componentName, newState, flags, userId);
+        } catch (RemoteException e) {
+            crash(e);
+            throw new IllegalStateException("Could not set enabled state for " + componentName, e);
+        }
+    }
+
+    public int getComponentEnabledSetting(ComponentName componentName, int userId) {
+        try {
+            IBPackageManagerService service = getService();
+            if (service == null) {
+                throw new IllegalStateException("PackageManager service is unavailable");
+            }
+            return service.getComponentEnabledSetting(componentName, userId);
+        } catch (RemoteException e) {
+            crash(e);
+            throw new IllegalStateException("Could not read enabled state for " + componentName, e);
+        }
+    }
+
     public List<ResolveInfo> queryIntentActivities(Intent intent, int flags, String resolvedType, int userId) {
         
         if (transactionThrottler.shouldThrottle()) {
@@ -569,7 +621,8 @@ public class BPackageManager extends BlackManager<IBPackageManagerService> {
         try {
             getService().clearPackage(packageName, userId);
         } catch (RemoteException e) {
-            e.printStackTrace();
+            throw new IllegalStateException("Could not clear package data for " + packageName
+                    + " user " + userId, e);
         }
     }
 
@@ -585,7 +638,8 @@ public class BPackageManager extends BlackManager<IBPackageManagerService> {
         try {
             getService().uninstallPackageAsUser(packageName, userId);
         } catch (RemoteException e) {
-            e.printStackTrace();
+            throw new IllegalStateException("Could not uninstall " + packageName
+                    + " for user " + userId, e);
         }
     }
 
@@ -593,7 +647,7 @@ public class BPackageManager extends BlackManager<IBPackageManagerService> {
         try {
             getService().uninstallPackage(packageName);
         } catch (RemoteException e) {
-            e.printStackTrace();
+            throw new IllegalStateException("Could not uninstall package " + packageName, e);
         }
     }
 

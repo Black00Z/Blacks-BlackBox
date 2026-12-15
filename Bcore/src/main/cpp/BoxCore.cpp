@@ -15,6 +15,7 @@
 #include <Hook/RuntimeHook.h>
 #include "Utils/HexDump.h"
 #include "Utils/VirtualSpoof.h"
+#include "Utils/LinkerReservationHook.h"
 #include "hidden_api.h"
 
 struct {
@@ -104,8 +105,21 @@ void init(JNIEnv *env, jobject clazz, jint api_level) {
 void addIORule(JNIEnv *env, jclass clazz, jstring target_path,
                jstring relocate_path) {
     ALOGD("set addIORule");
-    IO::addRule(env->GetStringUTFChars(target_path, JNI_FALSE),
-                env->GetStringUTFChars(relocate_path, JNI_FALSE));
+    if (target_path == nullptr || relocate_path == nullptr) {
+        return;
+    }
+    const char *target = env->GetStringUTFChars(target_path, nullptr);
+    if (target == nullptr) {
+        return;
+    }
+    const char *relocate = env->GetStringUTFChars(relocate_path, nullptr);
+    if (relocate == nullptr) {
+        env->ReleaseStringUTFChars(target_path, target);
+        return;
+    }
+    IO::addRule(target, relocate);
+    env->ReleaseStringUTFChars(target_path, target);
+    env->ReleaseStringUTFChars(relocate_path, relocate);
 }
 
 void enableIO(JNIEnv *env, jclass clazz) {
@@ -130,6 +144,16 @@ bool disableResourceLoading(JNIEnv *env, jclass clazz) {
         return false;
     }
     return true;
+}
+
+void enableChromiumLinkerReservationCompatibility(JNIEnv *env, jclass clazz,
+                                                  jstring nativeLibraryDirectory) {
+    const char *directory = nativeLibraryDirectory == nullptr
+            ? nullptr : env->GetStringUTFChars(nativeLibraryDirectory, nullptr);
+    installChromiumLinkerReservationHook(directory);
+    if (directory != nullptr) {
+        env->ReleaseStringUTFChars(nativeLibraryDirectory, directory);
+    }
 }
 
 void setDeviceSpoof(JNIEnv *env, jclass clazz,
@@ -162,6 +186,7 @@ void setDeviceSpoof(JNIEnv *env, jclass clazz,
 static JNINativeMethod gMethods[] = {
         {"disableHiddenApi", "()Z",                               (void *) disableHiddenApi},
         {"disableResourceLoading", "()Z",                         (void *) disableResourceLoading},
+        {"enableChromiumLinkerReservationCompatibility", "(Ljava/lang/String;)V", (void *) enableChromiumLinkerReservationCompatibility},
         {"hideXposed", "()V",                                     (void *) hideXposed},
         {"addIORule",  "(Ljava/lang/String;Ljava/lang/String;)V", (void *) addIORule},
         {"enableIO",   "()V",                                     (void *) enableIO},

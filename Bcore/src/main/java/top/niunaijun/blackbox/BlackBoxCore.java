@@ -1122,10 +1122,19 @@ public class BlackBoxCore extends ClientConfiguration {
 
         Intent launchIntentForPackage = getBPackageManager().getLaunchIntentForPackage(packageName, userId);
         if (launchIntentForPackage == null) {
+            Slog.w(TAG, "No launch activity found for package " + packageName + " in user " + userId);
             return false;
         }
-        startActivity(launchIntentForPackage, userId);
-        return true;
+        if (mClientConfiguration.isEnableLauncherActivity()) {
+            return LauncherActivity.launch(launchIntentForPackage, userId);
+        }
+
+        int launchResult = getBActivityManager().startActivityWithResult(launchIntentForPackage, userId);
+        if (launchResult == BActivityManager.RESULT_LAUNCH_OUTCOME_UNKNOWN) {
+            Slog.w(TAG, "Launch outcome is unknown for package " + packageName + " in user " + userId);
+            return true;
+        }
+        return launchResult >= 0;
     }
     public boolean isInstalled(String packageName, int userId) {
         return getBPackageManager().isInstalled(packageName, userId);

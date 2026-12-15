@@ -11,10 +11,12 @@ import androidx.annotation.Nullable;
 
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.R;
+import top.niunaijun.blackbox.fake.frameworks.BActivityManager;
 import top.niunaijun.blackbox.utils.Slog;
 import android.util.Log;
 import android.widget.ImageView;
 import android.widget.TextView;
+import android.widget.Toast;
 import android.view.animation.OvershootInterpolator;
 
 
@@ -26,7 +28,7 @@ public class LauncherActivity extends Activity {
     public static final String KEY_USER_ID = "launch_user_id";
     private boolean isRunning = false;
 
-    public static void launch(Intent intent, int userId) {
+    public static boolean launch(Intent intent, int userId) {
         try {
             Intent splash = new Intent();
             splash.setClass(BlackBoxCore.getContext(), LauncherActivity.class);
@@ -37,8 +39,10 @@ public class LauncherActivity extends Activity {
             splash.putExtra(LauncherActivity.KEY_USER_ID, userId);
             BlackBoxCore.getContext().startActivity(splash);
             Slog.d(TAG, "LauncherActivity.launch() called for package: " + intent.getPackage());
+            return true;
         } catch (Exception e) {
             Slog.e(TAG, "Error in LauncherActivity.launch()", e);
+            return false;
         }
     }
 
@@ -122,7 +126,7 @@ public class LauncherActivity extends Activity {
             }
             
             
-            launchAppAsync(launchIntent, userId);
+            launchAppAsync(launchIntent, packageName, userId);
             
         } catch (Exception e) {
             Slog.e(TAG, "Critical error in LauncherActivity.onCreate()", e);
@@ -173,7 +177,7 @@ public class LauncherActivity extends Activity {
     }
 
     
-    private void launchAppAsync(final Intent launchIntent, final int userId) {
+    private void launchAppAsync(final Intent launchIntent, final String packageName, final int userId) {
         new Thread(() -> {
             try {
                 Slog.d(TAG, "Starting app launch in background thread");
@@ -182,20 +186,36 @@ public class LauncherActivity extends Activity {
                 Thread.sleep(100);
                 
                 
-                BlackBoxCore.getBActivityManager().startActivity(launchIntent, userId);
-                
-                Slog.d(TAG, "App launch initiated successfully");
+                int result = BlackBoxCore.getBActivityManager().startActivityWithResult(launchIntent, userId);
+                if (result == BActivityManager.RESULT_LAUNCH_OUTCOME_UNKNOWN) {
+                    Slog.w(TAG, "Could not confirm whether guest app opened: " + packageName);
+                    runOnUiThread(() -> {
+                        Toast.makeText(LauncherActivity.this,
+                                "Could not confirm whether " + packageName + " opened. Please check if it opened.",
+                                Toast.LENGTH_SHORT).show();
+                        finish();
+                    });
+                    return;
+                }
+                if (result < 0) {
+                    Slog.e(TAG, "Failed to launch package " + packageName + ", result: " + result);
+                    runOnUiThread(() -> {
+                        Toast.makeText(LauncherActivity.this,
+                                "Unable to launch " + packageName + " (result " + result + ")",
+                                Toast.LENGTH_LONG).show();
+                        finish();
+                    });
+                    return;
+                }
+
+                Slog.d(TAG, "App launch initiated successfully for package: " + packageName + ", result: " + result);
             } catch (Exception e) {
                 Slog.e(TAG, "Error launching app", e);
-                
-                
                 runOnUiThread(() -> {
-                    try {
-                        
-                        Slog.e(TAG, "Failed to launch app: " + e.getMessage());
-                    } catch (Exception uiException) {
-                        Slog.e(TAG, "Error showing error message", uiException);
-                    }
+                    Toast.makeText(LauncherActivity.this,
+                            "Unable to launch " + packageName,
+                            Toast.LENGTH_SHORT).show();
+                    finish();
                 });
             }
         }, "AppLaunchThread").start();

@@ -1,6 +1,9 @@
 package com.onebitmonochrome.blacksbbox.view.apps
 
+import android.app.Activity
+import android.content.Intent
 import android.graphics.Point
+import android.net.Uri
 import android.os.Bundle
 import android.text.TextUtils
 import android.util.Log
@@ -10,9 +13,11 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.PopupMenu
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.os.bundleOf
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
@@ -22,6 +27,10 @@ import top.niunaijun.blackbox.BlackBoxCore
 import top.niunaijun.blackbox.core.env.SamsungHealthCompat
 import com.onebitmonochrome.blacksbbox.R
 import com.onebitmonochrome.blacksbbox.app.AppFreezeManager
+import com.onebitmonochrome.blacksbbox.app.AppManager
+import com.onebitmonochrome.blacksbbox.backup.AppPackageExporter
+import com.onebitmonochrome.blacksbbox.backup.AppPackageRestorer
+import com.onebitmonochrome.blacksbbox.backup.PackageOperationDaemon
 import com.onebitmonochrome.blacksbbox.bean.AppInfo
 import com.onebitmonochrome.blacksbbox.databinding.FragmentAppsBinding
 import com.onebitmonochrome.blacksbbox.util.InjectionUtil
@@ -32,6 +41,10 @@ import com.onebitmonochrome.blacksbbox.util.toast
 import com.onebitmonochrome.blacksbbox.view.base.LoadingActivity
 import com.onebitmonochrome.blacksbbox.view.main.MainActivity
 import java.util.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 
@@ -47,6 +60,37 @@ class AppsFragment : Fragment() {
     private val viewBinding: FragmentAppsBinding by inflate()
 
     private var popupMenu: PopupMenu? = null
+    private var pendingExportPackage: String? = null
+    private var pendingExportWithData = false
+    private var pendingExportStopDaemon = false
+    private var pendingRestoreStopDaemon = false
+
+    private val restorePackagePicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            val stopDaemonAfter = pendingRestoreStopDaemon
+            pendingRestoreStopDaemon = false
+            if (uri != null) {
+                restorePackage(uri, stopDaemonAfter)
+            } else {
+                PackageOperationDaemon.release(requireContext().applicationContext, stopDaemonAfter)
+            }
+        }
+
+    private val exportDestination =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val packageName = pendingExportPackage
+            val withData = pendingExportWithData
+            val stopDaemonAfter = pendingExportStopDaemon
+            pendingExportPackage = null
+            pendingExportWithData = false
+            pendingExportStopDaemon = false
+            val destination = result.data?.data
+            if (result.resultCode == Activity.RESULT_OK && destination != null && packageName != null) {
+                exportApp(packageName, withData, destination, stopDaemonAfter)
+            } else {
+                PackageOperationDaemon.release(requireContext().applicationContext, stopDaemonAfter)
+            }
+        }
 
     companion object {
         private const val TAG = "AppsFragment"
@@ -62,12 +106,24 @@ class AppsFragment : Fragment() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         userID = arguments?.getInt("userID", 0) ?: 0
+        pendingExportPackage = savedInstanceState?.getString("pendingExportPackage")
+        pendingExportWithData = savedInstanceState?.getBoolean("pendingExportWithData") ?: false
+        pendingExportStopDaemon = savedInstanceState?.getBoolean("pendingExportStopDaemon") ?: false
+        pendingRestoreStopDaemon = savedInstanceState?.getBoolean("pendingRestoreStopDaemon") ?: false
         try {
             viewModel =
                 ViewModelProvider(this, InjectionUtil.getAppsFactory()).get(AppsViewModel::class.java)
         } catch (e: Exception) {
             Log.e(TAG, "Error in onCreate (ViewModel init): ${e.message}")
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("pendingExportPackage", pendingExportPackage)
+        outState.putBoolean("pendingExportWithData", pendingExportWithData)
+        outState.putBoolean("pendingExportStopDaemon", pendingExportStopDaemon)
+        outState.putBoolean("pendingRestoreStopDaemon", pendingRestoreStopDaemon)
     }
 
     override fun onCreateView(
@@ -150,6 +206,10 @@ class AppsFragment : Fragment() {
 
             mAdapter.setItemClickListener { _, data, _ ->
                 try {
+                    if (data.isAddAction) {
+                        (activity as? MainActivity)?.showAddAppOptions(userID)
+                        return@setItemClickListener
+                    }
                     showLoading()
                     viewModel.launchApk(data.packageName, userID)
                 } catch (e: Exception) {
@@ -186,13 +246,13 @@ class AppsFragment : Fragment() {
                 BlackBoxCore.get().addServiceAvailableCallback {
                     Log.d(TAG, "Services became available, refreshing app list")
                     
-                    viewModel.getInstalledAppsWithRetry(userID)
+                    viewModel.getInstalledApps(userID)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error registering service available callback: ${e.message}")
             }
             
-            viewModel.getInstalledAppsWithRetry(userID)
+            viewModel.getInstalledApps(userID)
         } catch (e: Exception) {
             Log.e(TAG, "Error in onStart: ${e.message}")
         }
@@ -203,23 +263,18 @@ class AppsFragment : Fragment() {
         try {
             val point = Point()
             var isScrolling = false
-            var scrollStartTime = 0L
             
             viewBinding.recyclerView.setOnTouchListener { _, e ->
                 try {
                     when (e.action) {
                         MotionEvent.ACTION_DOWN -> {
-                            
                             isScrolling = false
-                            scrollStartTime = System.currentTimeMillis()
-                            point.set(0, 0)
+                            point.set(e.rawX.toInt(), e.rawY.toInt())
                         }
                         
                         MotionEvent.ACTION_UP -> {
-                            val scrollDuration = System.currentTimeMillis() - scrollStartTime
-
-                            // Close any active menu when user finishes a move/scroll gesture.
-                            if (isScrolling || isMove(point, e) || scrollDuration >= 500) {
+                            // Keep a long-press menu open unless the gesture actually moved.
+                            if (isScrolling || isMove(point, e)) {
                                 popupMenu?.dismiss()
                                 popupMenu = null
                             }
@@ -228,12 +283,6 @@ class AppsFragment : Fragment() {
                         }
 
                         MotionEvent.ACTION_MOVE -> {
-                            if (point.x == 0 && point.y == 0) {
-                                point.x = e.rawX.toInt()
-                                point.y = e.rawY.toInt()
-                            }
-                            
-                            
                             if (isMove(point, e)) {
                                 isScrolling = true
                                 popupMenu?.dismiss()
@@ -296,6 +345,10 @@ class AppsFragment : Fragment() {
                 Log.w(TAG, "Invalid positions for move: from=$fromPosition, to=$toPosition, size=${items.size}")
                 return
             }
+
+            if (items[fromPosition].isAddAction || items[toPosition].isAddAction) {
+                return
+            }
             
             if (fromPosition < toPosition) {
                 for (i in fromPosition until toPosition) {
@@ -332,6 +385,9 @@ class AppsFragment : Fragment() {
     private fun setOnLongClick() {
         try {
             mAdapter.setItemLongClickListener { view, data, _ ->
+                if (data.isAddAction) {
+                    return@setItemLongClickListener
+                }
                 try {
                     popupMenu = PopupMenu(requireContext(),view).also {
                         it.inflate(R.menu.app_menu)
@@ -367,6 +423,10 @@ class AppsFragment : Fragment() {
                                         stopApk(data)
                                     }
 
+                                    R.id.app_export -> {
+                                        showExportOptions(data)
+                                    }
+
                                     R.id.app_shortcut -> {
                                         ShortcutUtil.createShortcut(requireContext(), userID, data)
                                     }
@@ -393,6 +453,157 @@ class AppsFragment : Fragment() {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error in setOnLongClick: ${e.message}")
+        }
+    }
+
+    private fun showExportOptions(info: AppInfo) {
+        AlertDialog.Builder(requireContext())
+            .setTitle(getString(R.string.app_export_title, info.name))
+            .setItems(arrayOf(getString(R.string.app_export_only), getString(R.string.app_export_with_data))) { _, choice ->
+                val withData = choice == 1
+                AlertDialog.Builder(requireContext())
+                    .setTitle(R.string.app_export)
+                    .setMessage(if (withData) R.string.app_export_data_message else R.string.app_export_only_message)
+                    .setPositiveButton(R.string.app_export_choose_location) { _, _ ->
+                        val stopDaemonAfter = try {
+                            PackageOperationDaemon.acquire(
+                                requireContext().applicationContext,
+                                AppManager.mBlackBoxLoader.daemonEnable()
+                            )
+                        } catch (error: Exception) {
+                            Log.e(TAG, "Cannot keep BlackBox core active for export", error)
+                            requireContext().toast(getString(R.string.package_backup_core_start_failed))
+                            return@setPositiveButton
+                        }
+                        pendingExportPackage = info.packageName
+                        pendingExportWithData = withData
+                        pendingExportStopDaemon = stopDaemonAfter
+                        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "application/octet-stream"
+                            putExtra(Intent.EXTRA_TITLE, info.packageName + ".00z")
+                        }
+                        try {
+                            exportDestination.launch(intent)
+                        } catch (error: Exception) {
+                            pendingExportPackage = null
+                            pendingExportWithData = false
+                            pendingExportStopDaemon = false
+                            PackageOperationDaemon.release(requireContext().applicationContext, stopDaemonAfter)
+                            Log.e(TAG, "Cannot open export destination picker", error)
+                            requireContext().toast(getString(R.string.app_export_picker_failed))
+                        }
+                    }
+                    .setNegativeButton(R.string.cancel, null)
+                    .show()
+            }
+            .show()
+    }
+
+    fun showRestorePackagePicker() {
+        try {
+            AlertDialog.Builder(requireContext())
+                .setTitle(R.string.restore_from_package)
+                .setMessage(R.string.restore_package_warning)
+                .setPositiveButton(R.string.restore_choose_package) { _, _ ->
+                    val stopDaemonAfter = try {
+                        PackageOperationDaemon.acquire(
+                            requireContext().applicationContext,
+                            AppManager.mBlackBoxLoader.daemonEnable()
+                        )
+                    } catch (error: Exception) {
+                        Log.e(TAG, "Cannot keep BlackBox core active for restore", error)
+                        requireContext().toast(getString(R.string.package_backup_core_start_failed))
+                        return@setPositiveButton
+                    }
+                    pendingRestoreStopDaemon = stopDaemonAfter
+                    try {
+                        restorePackagePicker.launch(arrayOf("*/*"))
+                    } catch (error: Exception) {
+                        pendingRestoreStopDaemon = false
+                        PackageOperationDaemon.release(requireContext().applicationContext, stopDaemonAfter)
+                        Log.e(TAG, "Cannot open restore package picker", error)
+                        requireContext().toast(getString(R.string.app_export_picker_failed))
+                    }
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        } catch (error: Exception) {
+            Log.e(TAG, "Cannot show restore package warning", error)
+        }
+    }
+
+    private fun restorePackage(source: Uri, stopDaemonAfter: Boolean) {
+        val appContext = requireContext().applicationContext
+        showLoading()
+        viewLifecycleOwner.lifecycleScope.launch {
+            var result: com.onebitmonochrome.blacksbbox.backup.AppPackageRestoreResult? = null
+            var failure: String? = null
+            try {
+                result = withContext(Dispatchers.IO) {
+                    AppPackageRestorer.restore(appContext, source, userID)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(TAG, "Package restore failed", error)
+                failure = error.localizedMessage ?: getString(R.string.restore_unknown_error)
+            } finally {
+                hideLoading()
+                PackageOperationDaemon.release(appContext, stopDaemonAfter)
+            }
+
+            if (result != null) {
+                viewModel.getInstalledApps(userID)
+                scanUser()
+                val message = if (result.includesData) {
+                    getString(R.string.restore_success_with_data, result.packageName)
+                } else {
+                    getString(R.string.restore_success_app_only, result.packageName)
+                }
+                requireContext().toast(message)
+            } else {
+                AlertDialog.Builder(requireContext())
+                    .setTitle(R.string.restore_failed_title)
+                    .setMessage(failure ?: getString(R.string.restore_unknown_error))
+                    .setPositiveButton(R.string.done, null)
+                    .show()
+            }
+        }
+    }
+
+    private fun exportApp(
+        packageName: String,
+        withData: Boolean,
+        destination: Uri,
+        stopDaemonAfter: Boolean
+    ) {
+        val appContext = requireContext().applicationContext
+        showLoading()
+        viewLifecycleOwner.lifecycleScope.launch {
+            var failure: String? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    AppPackageExporter.export(appContext, destination, packageName, userID, withData)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(TAG, "App export failed for " + packageName, error)
+                failure = error.localizedMessage ?: getString(R.string.app_export_unknown_error)
+            } finally {
+                hideLoading()
+                PackageOperationDaemon.release(appContext, stopDaemonAfter)
+            }
+            if (failure == null) {
+                requireContext().toast(getString(R.string.app_export_success))
+            } else {
+                AlertDialog.Builder(requireContext())
+                    .setTitle(R.string.app_export_failed_title)
+                    .setMessage(getString(R.string.app_export_failed_message, failure))
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+            }
         }
     }
 
@@ -426,8 +637,19 @@ class AppsFragment : Fragment() {
             viewModel.appsLiveData.observe(viewLifecycleOwner) {
                 try {
                     if (it != null) {
-                        mAdapter.setItems(it)
-                        if (it.isEmpty()) {
+                        val displayedApps = it.filterNot { app -> app.isAddAction }.toMutableList()
+                        displayedApps.add(
+                            AppInfo(
+                                name = getString(R.string.add_app),
+                                icon = null,
+                                packageName = "",
+                                sourceDir = "",
+                                isXpModule = false,
+                                isAddAction = true
+                            )
+                        )
+                        mAdapter.setItems(displayedApps)
+                        if (displayedApps.isEmpty()) {
                             viewBinding.stateView.showEmpty()
                         } else {
                             viewBinding.stateView.showContent()
@@ -467,7 +689,10 @@ class AppsFragment : Fragment() {
             viewModel.updateSortLiveData.observe(viewLifecycleOwner) {
                 try {
                     if (this::mAdapter.isInitialized) {
-                        viewModel.updateApkOrder(userID, mAdapter.getItems())
+                        viewModel.updateApkOrder(
+                            userID,
+                            mAdapter.getItems().filterNot { app -> app.isAddAction }
+                        )
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Error observing sort data: ${e.message}")

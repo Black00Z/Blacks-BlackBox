@@ -19,6 +19,10 @@ import com.onebitmonochrome.blacksbbox.util.getString
 class AppsRepository {
     val TAG: String = "AppsRepository"
     private var mInstalledList = mutableListOf<AppInfo>()
+    private val pickerDiagnosticPackages = setOf(
+            "org.cromite.cromite",
+            "org.cromite.webview_shell"
+    )
 
     
     private fun safeLoadAppLabel(applicationInfo: ApplicationInfo): String {
@@ -84,15 +88,50 @@ class AppsRepository {
                 val installedApplications: List<ApplicationInfo> =
                         BlackBoxCore.getPackageManager().getInstalledApplications(0)
                 val installedList = mutableListOf<AppInfo>()
+                val foundDiagnosticPackages = mutableSetOf<String>()
 
                 for (installedApplication in installedApplications) {
                     try {
+                        val packageName = installedApplication.packageName
+                        val diagnose = packageName in pickerDiagnosticPackages
+                        if (diagnose) {
+                            foundDiagnosticPackages.add(packageName)
+                            Log.i(
+                                    TAG,
+                                    "Installed-app picker candidate: package=$packageName, " +
+                                            "flags=0x${installedApplication.flags.toString(16)}, " +
+                                            "sourceDir=${installedApplication.sourceDir}, " +
+                                            "splitCount=${installedApplication.splitSourceDirs?.size ?: 0}"
+                            )
+                        }
+
                         val file = File(installedApplication.sourceDir)
 
-                        if ((installedApplication.flags and ApplicationInfo.FLAG_SYSTEM) != 0)
-                                continue
+                        if ((installedApplication.flags and ApplicationInfo.FLAG_SYSTEM) != 0) {
+                            if (diagnose) {
+                                Log.w(TAG, "Installed-app picker excluded $packageName: system app")
+                            }
+                            continue
+                        }
 
-                        if (!AbiUtils.isSupport(file)) continue
+                        val abiSupported = AbiUtils.isSupportPackage(
+                                file,
+                                installedApplication.splitSourceDirs
+                        )
+                        if (diagnose) {
+                            Log.i(
+                                    TAG,
+                                    "Installed-app picker ABI result: package=$packageName, " +
+                                            "host64Bit=${BlackBoxCore.is64Bit()}, supported=$abiSupported, " +
+                                            "baseApkExists=${file.isFile}, baseApkReadable=${file.canRead()}"
+                            )
+                        }
+                        if (!abiSupported) {
+                            if (diagnose) {
+                                Log.w(TAG, "Installed-app picker excluded $packageName: ABI check failed")
+                            }
+                            continue
+                        }
 
                         
                         if (BlackBoxCore.get().isBlackBoxApp(installedApplication.packageName)) {
@@ -116,12 +155,25 @@ class AppsRepository {
                                         isXpModule
                                 )
                         installedList.add(info)
+                        if (diagnose) {
+                            Log.i(TAG, "Installed-app picker included $packageName")
+                        }
                     } catch (e: Exception) {
-                        Log.e(
-                                TAG,
-                                "Error processing app ${installedApplication.packageName}: ${e.message}"
-                        )
+                        if (installedApplication.packageName in pickerDiagnosticPackages) {
+                            Log.e(TAG, "Installed-app picker failed for ${installedApplication.packageName}", e)
+                        } else {
+                            Log.e(
+                                    TAG,
+                                    "Error processing app ${installedApplication.packageName}: ${e.message}"
+                            )
+                        }
                     }
+                }
+                (pickerDiagnosticPackages - foundDiagnosticPackages).forEach { packageName ->
+                    Log.w(
+                            TAG,
+                            "Installed-app picker: host PackageManager did not return $packageName"
+                    )
                 }
                 this.mInstalledList.clear()
                 this.mInstalledList.addAll(installedList)
@@ -441,7 +493,7 @@ class AppsRepository {
         }
     }
 
-    private fun normalizeApkSource(source: String): String {
+    internal fun normalizeApkSource(source: String): String {
         val s = source.trim()
         if (s.isEmpty()) return s
 
@@ -455,10 +507,10 @@ class AppsRepository {
             return "content://" + s.removePrefix("content:/")
         }
         if (s.startsWith("/file:/")) {
-            return "file://" + s.removePrefix("/file:/")
+            return "file:///" + s.removePrefix("/file:/")
         }
         if (s.startsWith("file:/") && !s.startsWith("file://")) {
-            return "file://" + s.removePrefix("file:/")
+            return "file:///" + s.removePrefix("file:/")
         }
         return s
     }

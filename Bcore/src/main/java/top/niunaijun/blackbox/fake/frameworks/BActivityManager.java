@@ -22,6 +22,7 @@ import top.niunaijun.blackbox.utils.Slog;
 
 public class BActivityManager extends BlackManager<IBActivityManagerService> {
     private static final String TAG = "BActivityManager";
+    public static final int RESULT_LAUNCH_OUTCOME_UNKNOWN = Integer.MIN_VALUE;
     private static final BActivityManager sActivityManager = new BActivityManager();
 
     public static BActivityManager get() {
@@ -87,43 +88,84 @@ public class BActivityManager extends BlackManager<IBActivityManagerService> {
     public void startActivity(Intent intent, int userId) {
         int retryCount = 0;
         final int maxRetries = 3;
-        
+
         while (retryCount < maxRetries) {
+            IBActivityManagerService service;
             try {
-                IBActivityManagerService service = getService();
-                if (service != null) {
-                    service.startActivity(intent, userId);
-                    return; 
-                } else {
-                    Slog.w(TAG, "ActivityManager service is null, retry " + (retryCount + 1) + "/" + maxRetries);
-                    
+                service = getService();
+            } catch (Exception e) {
+                Slog.e(TAG, "Unable to get ActivityManager service before startActivity", e);
+                return;
+            }
+
+            if (service == null) {
+                retryCount++;
+                Slog.w(TAG, "ActivityManager service is null, retry " + retryCount + "/" + maxRetries);
+                if (retryCount < maxRetries) {
                     try {
-                        Thread.sleep(200 * (retryCount + 1)); 
+                        Thread.sleep(200 * retryCount);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            try {
+                service.startActivity(intent, userId);
+            } catch (DeadObjectException e) {
+                clearServiceCache();
+                Slog.e(TAG, "ActivityManager service died during startActivity; launch outcome is unknown", e);
+            } catch (Exception e) {
+                Slog.e(TAG, "startActivity failed after dispatch was attempted; launch outcome is unknown", e);
+            }
+            return;
+        }
+
+        Slog.e(TAG, "Failed to start activity: ActivityManager service unavailable before dispatch");
+    }
+
+    public int startActivityWithResult(Intent intent, int userId) {
+        int retryCount = 0;
+        final int maxRetries = 3;
+
+        while (retryCount < maxRetries) {
+            IBActivityManagerService service;
+            try {
+                service = getService();
+            } catch (Exception e) {
+                Slog.e(TAG, "Unable to get ActivityManager service before startActivityWithResult", e);
+                return -1;
+            }
+
+            if (service == null) {
+                retryCount++;
+                Slog.w(TAG, "ActivityManager service is null, retry " + retryCount + "/" + maxRetries);
+                if (retryCount < maxRetries) {
+                    try {
+                        Thread.sleep(200 * retryCount);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         break;
                     }
                 }
-            } catch (DeadObjectException e) {
-                Slog.w(TAG, "ActivityManager service died, clearing cache and retrying " + (retryCount + 1) + "/" + maxRetries);
-                clearServiceCache(); 
-                try {
-                    Thread.sleep(100); 
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            } catch (RemoteException e) {
-                Slog.e(TAG, "RemoteException in startActivity", e);
-                break; 
-            } catch (Exception e) {
-                Slog.e(TAG, "Unexpected error in startActivity", e);
-                break;
+                continue;
             }
-            retryCount++;
+
+            try {
+                return service.startActivityWithResult(intent, userId);
+            } catch (DeadObjectException e) {
+                clearServiceCache();
+                Slog.e(TAG, "ActivityManager service died during startActivityWithResult; launch outcome is unknown", e);
+            } catch (Exception e) {
+                Slog.e(TAG, "startActivityWithResult failed after dispatch was attempted; launch outcome is unknown", e);
+            }
+            return RESULT_LAUNCH_OUTCOME_UNKNOWN;
         }
-        
-        Slog.e(TAG, "Failed to start activity after " + maxRetries + " retries");
+
+        Slog.e(TAG, "Failed to start activity: ActivityManager service unavailable before dispatch");
+        return -1;
     }
 
     public int startActivityAms(int userId, Intent intent, String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flags, Bundle options) {

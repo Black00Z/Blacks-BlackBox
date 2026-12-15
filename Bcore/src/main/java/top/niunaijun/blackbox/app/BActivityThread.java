@@ -358,6 +358,18 @@ public class BActivityThread extends IBActivityThread.Stub {
     public synchronized void handleBindApplication(String packageName, String processName) {
         if (isInit())
             return;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            String webViewSuffix = getUserId() + ":" + packageName + ":" + processName;
+            try {
+                WebView.setDataDirectorySuffix(webViewSuffix);
+            } catch (RuntimeException e) {
+                Slog.e(TAG, "Failed to set WebView data directory suffix before guest initialization: "
+                        + webViewSuffix, e);
+                throw e;
+            }
+        }
+
         try {
             CrashHandler.create();
         } catch (Throwable ignored) {
@@ -402,9 +414,8 @@ public class BActivityThread extends IBActivityThread.Stub {
 
         Context packageContext = createPackageContext(applicationInfo);
         Object loadedApk = BRContextImpl.get(packageContext).mPackageInfo();
+        synchronizeLoadedApkDataPaths(loadedApk, packageContext, applicationInfo);
         BRLoadedApk.get(loadedApk)._set_mSecurityViolation(false);
-        
-        BRLoadedApk.get(loadedApk)._set_mApplicationInfo(applicationInfo);
 
         try {
             top.niunaijun.blackbox.utils.Reflector.with(loadedApk).field("mClassLoader").set(null);
@@ -449,10 +460,6 @@ public class BActivityThread extends IBActivityThread.Stub {
                 StrictModeCompat.disableDeathOnFileUriExposure();
             }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            WebView.setDataDirectorySuffix(getUserId() + ":" + packageName + ":" + processName);
-        }
-
         VirtualRuntime.setupRuntime(processName, applicationInfo);
 
         BRVMRuntime.get(BRVMRuntime.get().getRuntime()).setTargetSdkVersion(applicationInfo.targetSdkVersion);
@@ -461,6 +468,10 @@ public class BActivityThread extends IBActivityThread.Stub {
         }
 
         NativeCore.init(Build.VERSION.SDK_INT);
+        if (applicationInfo.nativeLibraryDir != null
+                && new File(applicationInfo.nativeLibraryDir, "libchrome.so").isFile()) {
+            NativeCore.enableChromiumLinkerReservationCompatibility(applicationInfo.nativeLibraryDir);
+        }
         assert packageContext != null;
         IOCore.get().enableRedirect(packageContext);
 
@@ -1121,6 +1132,64 @@ public class BActivityThread extends IBActivityThread.Stub {
             e.printStackTrace();
         }
         return null;
+    }
+
+    private void synchronizeLoadedApkDataPaths(
+            Object loadedApk,
+            Context packageContext,
+            ApplicationInfo applicationInfo
+    ) {
+        if (TextUtils.isEmpty(applicationInfo.dataDir)) {
+            throw new IllegalStateException("Virtual app data directory is missing for "
+                    + applicationInfo.packageName);
+        }
+
+        File virtualDataDir = new File(applicationInfo.dataDir);
+        File cachedDataDir = null;
+        try {
+            cachedDataDir = top.niunaijun.blackbox.utils.Reflector.with(loadedApk)
+                    .field("mDataDirFile").get();
+        } catch (Throwable error) {
+            Slog.w(TAG, "Could not inspect cached LoadedApk data directory for "
+                    + applicationInfo.packageName, error);
+        }
+        if (cachedDataDir != null
+                && !cachedDataDir.getAbsolutePath().equals(virtualDataDir.getAbsolutePath())) {
+            Slog.w(TAG, "Correcting LoadedApk data directory for " + applicationInfo.packageName
+                    + ": cached=" + cachedDataDir + " virtual=" + virtualDataDir);
+        }
+
+        // LoadedApk caches these values separately from mApplicationInfo. Updating only
+        // mApplicationInfo leaves ContextImpl.getFilesDir()/getDataDir() on the old path.
+        BRLoadedApk.get(loadedApk)._set_mApplicationInfo(applicationInfo);
+        setLoadedApkField(loadedApk, "mDataDir", applicationInfo.dataDir, applicationInfo.packageName);
+        setLoadedApkField(loadedApk, "mDataDirFile", virtualDataDir, applicationInfo.packageName);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            File deviceProtectedDataDir = TextUtils.isEmpty(applicationInfo.deviceProtectedDataDir)
+                    ? null : new File(applicationInfo.deviceProtectedDataDir);
+            setLoadedApkField(loadedApk, "mCredentialProtectedDataDirFile", virtualDataDir,
+                    applicationInfo.packageName);
+            setLoadedApkField(loadedApk, "mDeviceProtectedDataDirFile", deviceProtectedDataDir,
+                    applicationInfo.packageName);
+        }
+
+        File filesDir = packageContext.getFilesDir();
+        File contextDataDir = filesDir == null ? null : filesDir.getParentFile();
+        if (contextDataDir == null
+                || !contextDataDir.getAbsolutePath().equals(virtualDataDir.getAbsolutePath())) {
+            Slog.e(TAG, "Guest Context still resolves files outside its virtual data directory for "
+                    + applicationInfo.packageName + ": files=" + filesDir
+                    + " expectedDataDir=" + virtualDataDir);
+        }
+    }
+
+    private void setLoadedApkField(Object loadedApk, String fieldName, Object value, String packageName) {
+        try {
+            top.niunaijun.blackbox.utils.Reflector.with(loadedApk).field(fieldName).set(value);
+        } catch (Throwable error) {
+            Slog.e(TAG, "Could not set LoadedApk." + fieldName + " for " + packageName, error);
+        }
     }
 
     

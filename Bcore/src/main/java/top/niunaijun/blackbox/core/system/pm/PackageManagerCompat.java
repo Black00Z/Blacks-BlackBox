@@ -1,7 +1,9 @@
 package top.niunaijun.blackbox.core.system.pm;
 
 import android.annotation.SuppressLint;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.pm.ComponentInfo;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ConfigurationInfo;
@@ -225,6 +227,7 @@ public class PackageManagerCompat {
         ai.metaData = a.metaData;
         ai.processName = BPackageManagerService.fixProcessName(ai.packageName, ai.processName);
         ai.applicationInfo = generateApplicationInfo(a.owner, flags, state, userId);
+        applyComponentEnabledOverride(ai, a.getComponentName(), userId);
 
         // Activity-alias support: some apps (e.g., Instagram) use <activity-alias android:name=".InternalLauncher"
         // with android:targetActivity pointing at the real Activity class.
@@ -250,6 +253,7 @@ public class PackageManagerCompat {
         si.metaData = s.metaData;
         si.processName = BPackageManagerService.fixProcessName(si.packageName, si.processName);
         si.applicationInfo = generateApplicationInfo(s.owner, flags, state, userId);
+        applyComponentEnabledOverride(si, s.getComponentName(), userId);
         return si;
     }
 
@@ -267,6 +271,7 @@ public class PackageManagerCompat {
             pi.uriPermissionPatterns = null;
         }
         pi.applicationInfo = generateApplicationInfo(p.owner, flags, state, userId);
+        applyComponentEnabledOverride(pi, p.getComponentName(), userId);
         return pi;
     }
 
@@ -308,6 +313,9 @@ public class PackageManagerCompat {
                     .getPackageArchiveInfo(sourceDir, 0).applicationInfo;
         }
         ApplicationInfo ai = new ApplicationInfo(p.applicationInfo);
+        int appEnabledState = BPackageManagerService.get()
+                .getApplicationEnabledStateOverride(p.packageName, userId);
+        ai.enabled = applyEnabledState(ai.enabled, appEnabledState);
         if ((flags & PackageManager.GET_META_DATA) != 0) {
             ai.metaData = p.mAppMetaData;
         }
@@ -345,6 +353,56 @@ public class PackageManagerCompat {
         }
         fixJar(ai);
         return ai;
+    }
+
+    private static void applyComponentEnabledOverride(ComponentInfo info,
+                                                      ComponentName componentName,
+                                                      int userId) {
+        if (info == null || componentName == null) {
+            return;
+        }
+        int componentEnabledState = BPackageManagerService.get()
+                .getComponentEnabledStateOverride(componentName, userId);
+        info.enabled = applyEnabledState(info.enabled, componentEnabledState);
+    }
+
+    private static boolean applyEnabledState(boolean manifestEnabled, int enabledState) {
+        if (enabledState == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+            return true;
+        }
+        if (enabledState == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT) {
+            return manifestEnabled;
+        }
+        return false;
+    }
+
+    public static boolean isComponentEnabledForQuery(ComponentInfo info,
+                                                     ComponentName componentName,
+                                                     int flags, int userId) {
+        if (info == null || componentName == null) {
+            return false;
+        }
+        boolean applicationEnabled = info.applicationInfo == null || info.applicationInfo.enabled;
+        boolean componentEnabled = info.enabled;
+        if (applicationEnabled && componentEnabled) {
+            return true;
+        }
+        if ((flags & PackageManager.MATCH_DISABLED_COMPONENTS) != 0) {
+            return true;
+        }
+        if ((flags & PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS) == 0) {
+            return false;
+        }
+
+        int applicationState = BPackageManagerService.get()
+                .getApplicationEnabledStateOverride(info.packageName, userId);
+        int componentState = BPackageManagerService.get()
+                .getComponentEnabledStateOverride(componentName, userId);
+        boolean applicationMatches = applicationEnabled
+                || applicationState == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED;
+        boolean componentMatches = componentEnabled
+                || componentState == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED;
+        return applicationMatches && componentMatches;
     }
 
     private static void hydrateSplitApkPathsFromHost(ApplicationInfo ai) {
@@ -408,7 +466,8 @@ public class PackageManagerCompat {
         if (!state.installed || state.hidden) {
             return false;
         }
-        return true;
+        return !BPackageManagerService.get()
+                .isPackageBlockedByUninstallTransaction(appInfo.packageName);
     }
 
     private static void fixJar(ApplicationInfo info) {

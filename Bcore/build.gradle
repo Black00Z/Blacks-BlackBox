@@ -11,9 +11,6 @@ android {
     buildFeatures {
         aidl true
     }
-    buildFeatures {
-        prefab true
-    }
     defaultConfig {
         minSdkVersion rootProject.ext.minSdk
 
@@ -35,7 +32,7 @@ android {
         ndkBuild {
             path 'src/main/cpp/Android.mk'
         }
-        ndkVersion = "29.0.13846066"
+        ndkVersion = "28.2.13676358"
     }
 
     compileOptions {
@@ -88,7 +85,5 @@ dependencies {
 
     implementation 'com.github.tiann:FreeReflection:3.2.2'
 
-
-
-    
+    testImplementation libs.junit
 }

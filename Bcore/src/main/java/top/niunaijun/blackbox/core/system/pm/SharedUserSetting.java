@@ -40,7 +40,7 @@ public final class SharedUserSetting implements Parcelable {
                 + name + "/" + userId + "}";
     }
 
-    public static void saveSharedUsers() {
+    public static boolean saveSharedUsers() {
         Parcel parcel = Parcel.obtain();
         FileOutputStream fileOutputStream = null;
         AtomicFile atomicFile = new AtomicFile(BEnvironment.getSharedUserConf());
@@ -50,9 +50,17 @@ public final class SharedUserSetting implements Parcelable {
             fileOutputStream = atomicFile.startWrite();
             BzFileUtils.writeParcelToOutput(parcel, fileOutputStream);
             atomicFile.finishWrite(fileOutputStream);
+            return true;
         } catch (Exception e) {
             e.printStackTrace();
-            atomicFile.failWrite(fileOutputStream);
+            if (fileOutputStream != null) {
+                try {
+                    atomicFile.failWrite(fileOutputStream);
+                } catch (RuntimeException failError) {
+                    e.addSuppressed(failError);
+                }
+            }
+            return false;
         } finally {
             parcel.recycle();
         }

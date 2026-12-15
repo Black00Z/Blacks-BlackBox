@@ -1,7 +1,10 @@
 package top.niunaijun.blackbox.proxy;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.ResolveInfo;
+import android.net.Uri;
 import android.os.Bundle;
 
 import androidx.annotation.Nullable;
@@ -27,7 +30,30 @@ public class ProxyPendingActivity extends Activity {
         pendingActivityRecord.mTarget.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         pendingActivityRecord.mTarget.setExtrasClassLoader(BlackBoxCore.getApplication().getClassLoader());
         IntentSanitizer.restoreSanitizedClassExtras(pendingActivityRecord.mTarget, BActivityThread.getApplication().getClassLoader());
-        startActivity(pendingActivityRecord.mTarget);
+        Intent target = pendingActivityRecord.mTarget;
+        if (isUnavailableGuestMarketLink(target)) {
+            Slog.w(TAG, "Skipped a market link because its store app is not installed in guest "
+                    + BActivityThread.getAppPackageName());
+            return;
+        }
+        try {
+            startActivity(target);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Slog.w(TAG, "Could not deliver guest PendingIntent target; returning to guest app", e);
+        }
+    }
+
+    private boolean isUnavailableGuestMarketLink(Intent intent) {
+        Uri data = intent.getData();
+        if (data == null || !"market".equalsIgnoreCase(data.getScheme())) {
+            return false;
+        }
+        ResolveInfo guestHandler = BlackBoxCore.getBPackageManager().resolveActivity(
+                intent,
+                0,
+                intent.resolveTypeIfNeeded(getContentResolver()),
+                BActivityThread.getUserId());
+        return guestHandler == null;
     }
 
     public static class P0 extends ProxyPendingActivity {

@@ -16,22 +16,25 @@ import android.content.pm.ServiceInfo;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Binder;
+import android.os.Parcel;
 import android.os.RemoteException;
 import android.provider.OpenableColumns;
+import android.util.AtomicFile;
 import android.text.TextUtils;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.core.GmsCore;
@@ -39,6 +42,7 @@ import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.core.system.BProcessManagerService;
 import top.niunaijun.blackbox.core.system.ISystemService;
 import top.niunaijun.blackbox.core.system.ProcessRecord;
+import top.niunaijun.blackbox.core.system.notification.BNotificationManagerService;
 import top.niunaijun.blackbox.core.system.user.BUserHandle;
 import top.niunaijun.blackbox.core.system.user.BUserInfo;
 import top.niunaijun.blackbox.core.system.user.BUserManagerService;
@@ -60,8 +64,15 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
     public static BPackageManagerService sService = new BPackageManagerService();
     private final Settings mSettings = new Settings();
     private final ComponentResolver mComponentResolver;
+    private final PackageEnabledSettings mEnabledSettings = new PackageEnabledSettings();
+    private final UninstallTransactionManager mUninstallTransactions =
+            new UninstallTransactionManager(
+                    new UninstallTransactionManager.DefaultFileOperations(),
+                    new UninstallTransactionManager.FileJournalStore(BEnvironment.getUninstallJournalDir()),
+                    this::validateUninstallJournal);
     private static final BUserManagerService sUserManager = BUserManagerService.get();
     private final List<PackageMonitor> mPackageMonitors = new ArrayList<>();
+    private boolean mInstallRecoveryComplete;
 
     final Map<String, BPackageSettings> mPackages = mSettings.mPackages;
     final Object mInstallLock = new Object();
@@ -86,7 +97,12 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
             String action = intent.getAction();
             if (!TextUtils.isEmpty(action)) {
                 if ("android.intent.action.PACKAGE_ADDED".equals(action) || "android.intent.action.PACKAGE_REMOVED".equals(action)) {
-                    mSettings.scanPackage();
+                    synchronized (mInstallLock) {
+                        recoverUninstallTransactions();
+                        recoverInterruptedPackageInstalls();
+                        mSettings.scanPackage();
+                        recoverPendingEnabledStateTransaction();
+                    }
                 }
             }
         }
@@ -94,7 +110,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public ApplicationInfo getApplicationInfo(String packageName, int flags, int userId) {
-        if (!sUserManager.exists(userId)) return null;
+        if (!isValidUserId(userId)) return null;
         if (Objects.equals(packageName, BlackBoxCore.getHostPkg())) {
             try {
                 return BlackBoxCore.getPackageManager().getApplicationInfo(packageName, flags);
@@ -117,8 +133,104 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
     }
 
     @Override
+    public void setApplicationEnabledSetting(String packageName, int newState, int flags, int userId) {
+        synchronized (mInstallLock) {
+            validateEnabledState(newState, userId, false);
+            requireInstalledPackage(packageName, userId);
+            int oldState = mEnabledSettings.getApplicationState(packageName, userId);
+            if (!mEnabledSettings.setApplicationState(packageName, newState, userId)) {
+                throw new IllegalStateException("Could not persist enabled state for " + packageName);
+            }
+            killPackageIfRequired(packageName, oldState, newState, flags, userId);
+        }
+    }
+
+    @Override
+    public int getApplicationEnabledSetting(String packageName, int userId) {
+        validateEnabledState(PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, userId, false);
+        requireInstalledPackage(packageName, userId);
+        return mEnabledSettings.getApplicationState(packageName, userId);
+    }
+
+    @Override
+    public void setComponentEnabledSetting(ComponentName componentName, int newState, int flags, int userId) {
+        synchronized (mInstallLock) {
+            validateEnabledState(newState, userId, true);
+            if (componentName == null) {
+                throw new IllegalArgumentException("Component name is required");
+            }
+            requireInstalledPackage(componentName.getPackageName(), userId);
+            synchronized (mPackages) {
+                if (!componentExists(componentName)) {
+                    throw new IllegalArgumentException("Unknown component " + componentName);
+                }
+            }
+            int oldState = mEnabledSettings.getComponentState(componentName, userId);
+            if (!mEnabledSettings.setComponentState(componentName, newState, userId)) {
+                throw new IllegalStateException("Could not persist enabled state for " + componentName);
+            }
+            killPackageIfRequired(componentName.getPackageName(), oldState, newState, flags, userId);
+        }
+    }
+
+    @Override
+    public int getComponentEnabledSetting(ComponentName componentName, int userId) {
+        validateEnabledState(PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, userId, true);
+        if (componentName == null) {
+            throw new IllegalArgumentException("Component name is required");
+        }
+        requireInstalledPackage(componentName.getPackageName(), userId);
+        synchronized (mPackages) {
+            if (!componentExists(componentName)) {
+                throw new IllegalArgumentException("Unknown component " + componentName);
+            }
+        }
+        return mEnabledSettings.getComponentState(componentName, userId);
+    }
+
+    private void validateEnabledState(int newState, int userId, boolean componentState) {
+        if (!PackageEnabledSettings.isValidState(newState)
+                || (componentState
+                && newState == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED)) {
+            throw new IllegalArgumentException("Invalid enabled state: " + newState);
+        }
+        if (userId == BUserHandle.USER_ALL || !isValidUserId(userId)) {
+            throw new IllegalArgumentException("Invalid user id: " + userId);
+        }
+    }
+
+    private void killPackageIfRequired(String packageName, int oldState, int newState,
+                                       int flags, int userId) {
+        if (oldState != newState && (flags & PackageManager.DONT_KILL_APP) == 0) {
+            BProcessManagerService.get().killPackageAsUser(packageName, userId);
+        }
+    }
+
+    private void requireInstalledPackage(String packageName, int userId) {
+        if (TextUtils.isEmpty(packageName) || !isInstalled(packageName, userId)) {
+            throw new IllegalArgumentException("Package is not installed for user " + userId
+                    + ": " + packageName);
+        }
+    }
+
+    private boolean componentExists(ComponentName componentName) {
+        return mComponentResolver.getActivity(componentName) != null
+                || mComponentResolver.getReceiver(componentName) != null
+                || mComponentResolver.getService(componentName) != null
+                || mComponentResolver.getProvider(componentName) != null;
+    }
+
+    int getApplicationEnabledStateOverride(String packageName, int userId) {
+        return mEnabledSettings.getApplicationState(packageName, userId);
+    }
+
+    int getComponentEnabledStateOverride(ComponentName componentName, int userId) {
+        return mEnabledSettings.getComponentState(componentName, userId);
+    }
+
+    @Override
     public ResolveInfo resolveService(Intent intent, int flags, String resolvedType, int userId) {
-        if (!sUserManager.exists(userId)) return null;
+        if (!isValidUserId(userId)) return null;
         List<ResolveInfo> query = queryIntentServicesInternal(
                 intent, resolvedType, flags, userId);
         if (query != null) {
@@ -153,7 +265,8 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                 "com.samsung.android.service.health.HealthService"
         );
         ServiceInfo serviceInfo = getServiceInfo(component, flags, userId);
-        if (serviceInfo == null) {
+        if (!PackageManagerCompat.isComponentEnabledForQuery(
+                serviceInfo, component, flags, userId)) {
             return null;
         }
         ResolveInfo resolveInfo = new ResolveInfo();
@@ -172,7 +285,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         if (comp != null) {
             final List<ResolveInfo> list = new ArrayList<>(1);
             final ServiceInfo si = getServiceInfo(comp, flags, userId);
-            if (si != null) {
+            if (PackageManagerCompat.isComponentEnabledForQuery(si, comp, flags, userId)) {
                 
                 
                 
@@ -203,20 +316,20 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public ResolveInfo resolveActivity(Intent intent, int flags, String resolvedType, int userId) {
-        if (!sUserManager.exists(userId)) return null;
+        if (!isValidUserId(userId)) return null;
         List<ResolveInfo> resolves = queryIntentActivities(intent, resolvedType, flags, userId);
         return chooseBestActivity(intent, resolvedType, flags, resolves);
     }
 
     @Override
     public ProviderInfo resolveContentProvider(String authority, int flags, int userId) {
-        if (!sUserManager.exists(userId)) return null;
+        if (!isValidUserId(userId)) return null;
         return mComponentResolver.queryProvider(authority, flags, userId);
     }
 
     @Override
     public ResolveInfo resolveIntent(Intent intent, String resolvedType, int flags, int userId) {
-        if (!sUserManager.exists(userId)) return null;
+        if (!isValidUserId(userId)) return null;
         List<ResolveInfo> resolves = queryIntentActivities(intent, resolvedType, flags, userId);
         return chooseBestActivity(intent, resolvedType, flags, resolves);
     }
@@ -257,7 +370,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         if (comp != null) {
             final List<ResolveInfo> list = new ArrayList<>(1);
             final ActivityInfo ai = getActivity(comp, flags, userId);
-            if (ai != null) {
+            if (PackageManagerCompat.isComponentEnabledForQuery(ai, comp, flags, userId)) {
                 
                 
                 
@@ -265,8 +378,8 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                 final ResolveInfo ri = new ResolveInfo();
                 ri.activityInfo = ai;
                 list.add(ri);
-                return list;
             }
+            return list;
         }
 
         
@@ -278,6 +391,9 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
     @Override
     public List<ResolveInfo> queryIntentServices(
             Intent intent, int flags, int userId) {
+        if (!isValidUserId(userId)) {
+            return Collections.emptyList();
+        }
         final String resolvedType = intent.resolveTypeIfNeeded(BlackBoxCore.getContext().getContentResolver());
         return this.queryIntentServicesInternal(intent, resolvedType, flags, userId);
     }
@@ -299,7 +415,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public PackageInfo getPackageInfo(String packageName, int flags, int userId) {
-        if (!sUserManager.exists(userId)) return null;
+        if (!isValidUserId(userId)) return null;
         if (Objects.equals(packageName, BlackBoxCore.getHostPkg())) {
             try {
                 return BlackBoxCore.getPackageManager().getPackageInfo(packageName, flags);
@@ -324,7 +440,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public ServiceInfo getServiceInfo(ComponentName component, int flags, int userId) {
-        if (!sUserManager.exists(userId)) return null;
+        if (!isValidUserId(userId)) return null;
         synchronized (mPackages) {
             BPackage.Service s = mComponentResolver.getService(component);
             if (s != null) {
@@ -339,7 +455,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public ActivityInfo getReceiverInfo(ComponentName component, int flags, int userId) {
-        if (!sUserManager.exists(userId)) return null;
+        if (!isValidUserId(userId)) return null;
         synchronized (mPackages) {
             BPackage.Activity a = mComponentResolver.getReceiver(component);
             if (a != null) {
@@ -354,7 +470,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public ActivityInfo getActivityInfo(ComponentName component, int flags, int userId) {
-        if (!sUserManager.exists(userId)) return null;
+        if (!isValidUserId(userId)) return null;
         synchronized (mPackages) {
             BPackage.Activity a = mComponentResolver.getActivity(component);
 
@@ -370,7 +486,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public ProviderInfo getProviderInfo(ComponentName component, int flags, int userId) {
-        if (!sUserManager.exists(userId)) return null;
+        if (!isValidUserId(userId)) return null;
         synchronized (mPackages) {
             BPackage.Provider p = mComponentResolver.getProvider(component);
             if (p != null) {
@@ -394,7 +510,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
 
 
-        if (!sUserManager.exists(userId)) return Collections.emptyList();
+        if (!isValidUserId(userId)) return Collections.emptyList();
 
         
         synchronized (mPackages) {
@@ -418,7 +534,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     private List<ApplicationInfo> getInstalledApplicationsListInternal(int flags, int userId,
                                                                        int callingUid) {
-        if (!sUserManager.exists(userId)) return Collections.emptyList();
+        if (!isValidUserId(userId)) return Collections.emptyList();
 
         
         synchronized (mPackages) {
@@ -446,7 +562,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public List<ResolveInfo> queryIntentActivities(Intent intent, int flags, String resolvedType, int userId) throws RemoteException {
-        if (!sUserManager.exists(userId)) return Collections.emptyList();
+        if (!isValidUserId(userId)) return Collections.emptyList();
         final String pkgName = intent.getPackage();
         ComponentName comp = intent.getComponent();
         if (comp == null) {
@@ -459,7 +575,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         if (comp != null) {
             final List<ResolveInfo> list = new ArrayList<>(1);
             final ActivityInfo ai = getActivityInfo(comp, flags, userId);
-            if (ai != null) {
+            if (PackageManagerCompat.isComponentEnabledForQuery(ai, comp, flags, userId)) {
                 
                 
                 
@@ -498,7 +614,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public List<ResolveInfo> queryBroadcastReceivers(Intent intent, int flags, String resolvedType, int userId) throws RemoteException {
-        if (!sUserManager.exists(userId)) return Collections.emptyList();
+        if (!isValidUserId(userId)) return Collections.emptyList();
 
         ComponentName comp = intent.getComponent();
         if (comp == null) {
@@ -510,7 +626,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         if (comp != null) {
             final List<ResolveInfo> list = new ArrayList<>(1);
             final ActivityInfo ai = getReceiverInfo(comp, flags, userId);
-            if (ai != null) {
+            if (PackageManagerCompat.isComponentEnabledForQuery(ai, comp, flags, userId)) {
                 
                 
                 
@@ -538,7 +654,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public List<ProviderInfo> queryContentProviders(String processName, int uid, int flags, int userId) throws RemoteException {
-        if (!sUserManager.exists(userId)) return Collections.emptyList();
+        if (!isValidUserId(userId)) return Collections.emptyList();
 
         List<ProviderInfo> providers = new ArrayList<>();
         if (TextUtils.isEmpty(processName))
@@ -550,71 +666,481 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
     @Override
     public InstallResult installPackageAsUser(String file, InstallOption option, int userId) {
         synchronized (mInstallLock) {
-            return installPackageAsUserLocked(file, option, userId);
+            synchronized (mSettings.mAppIdRegistryLock) {
+                return installPackageAsUserLocked(file, option, userId, null);
+            }
+        }
+    }
+
+    @Override
+    public InstallResult installPackageForRestore(String file, InstallOption option, int userId,
+                                                  String restoreInstallId) {
+        if (!BPackageSettings.isValidRestoreInstallId(restoreInstallId)) {
+            return new InstallResult().installError("Invalid restore install UUID.");
+        }
+        synchronized (mInstallLock) {
+            synchronized (mSettings.mAppIdRegistryLock) {
+                return installPackageAsUserLocked(file, option, userId, restoreInstallId);
+            }
         }
     }
 
     @Override
     public void uninstallPackageAsUser(String packageName, int userId) throws RemoteException {
+        if (userId < 0) {
+            return;
+        }
         synchronized (mInstallLock) {
+            recoverUninstallTransactions(packageName);
             synchronized (mPackages) {
-                BPackageSettings ps = mPackages.get(packageName);
-                if (ps == null)
-                    return;
-
-                if (!isInstalled(packageName, userId)) {
-                    return;
+                if (!uninstallPackageAsUserLocked(packageName, userId, false)) {
+                    throw new IllegalStateException("Could not uninstall " + packageName
+                            + " for user " + userId);
                 }
-                boolean removeApp = ps.getUserState().size() <= 1;
-                BProcessManagerService.get().killPackageAsUser(packageName, userId);
-                int i = BPackageInstallerService.get().uninstallPackageAsUser(ps, removeApp, userId);
-                if (i < 0) {
-                    
-                }
-
-                if (removeApp) {
-                    mSettings.removePackage(packageName);
-                    mComponentResolver.removeAllComponents(ps.pkg);
-                } else {
-                    ps.removeUser(userId);
-                    ps.save();
-                }
-                onPackageUninstalled(packageName, removeApp, userId);
             }
         }
+    }
+
+    private boolean uninstallPackageAsUserLocked(String packageName, int userId,
+                                                   boolean allowDeletingUser) {
+        BPackageSettings ps = mPackages.get(packageName);
+        if (ps == null) {
+            return true;
+        }
+        boolean installed = allowDeletingUser
+                ? ps.getInstalled(userId)
+                : isInstalled(packageName, userId);
+        if (!installed) {
+            return true;
+        }
+
+        BPackageUserState allUsersState = ps.userState.get(BUserHandle.USER_ALL);
+        boolean installedForAllUsers = allUsersState != null && allUsersState.installed;
+        boolean removeApp = !installedForAllUsers;
+        for (Integer installedUserId : ps.getUserIds()) {
+            if (installedUserId >= 0 && installedUserId != userId
+                    && ps.getInstalled(installedUserId)) {
+                removeApp = false;
+                break;
+            }
+        }
+
+        BProcessManagerService.get().killPackageAsUser(packageName, userId);
+        List<Integer> trackedUsers = ps.getUserIds();
+        List<UninstallTransactionManager.PathSpec> paths = userUninstallPaths(
+                packageName, userId, removeApp);
+        UninstallTransactionManager.Journal journal;
+        try {
+            journal = mUninstallTransactions.prepare(packageName,
+                    UninstallTransactionManager.Kind.USER, userId, removeApp,
+                    installedForAllUsers && !removeApp, trackedUsers, paths);
+            journal = mUninstallTransactions.stage(journal);
+        } catch (IOException error) {
+            throw uninstallFailure("Could not stage uninstall data", packageName, userId, error);
+        }
+
+        if (removeApp) {
+            try {
+                journal = mUninstallTransactions.markCommitting(journal);
+            } catch (IOException error) {
+                rollbackUninstallBeforeCommit(journal, error, packageName, userId);
+            }
+            try {
+                journal = mUninstallTransactions.markCommitted(journal);
+            } catch (IOException error) {
+                try {
+                    recoverUninstallTransactions(packageName);
+                } catch (RuntimeException recoveryError) {
+                    error.addSuppressed(recoveryError);
+                }
+                throw uninstallFailure("Could not durably commit final-user uninstall; recovery is required",
+                        packageName, userId, error);
+            }
+            finishCommittedUninstall(journal, packageName, true, userId);
+            return true;
+        }
+
+        BPackageUserState oldState = ps.userState.get(userId);
+        BPackageUserState oldStateCopy = oldState == null ? null : new BPackageUserState(oldState);
+        try {
+            journal = mUninstallTransactions.markCommitting(journal);
+        } catch (IOException error) {
+            rollbackUninstallBeforeCommit(journal, error, packageName, userId);
+        }
+        if (installedForAllUsers) {
+            ps.setInstalled(false, userId);
+            ps.setStopped(true, userId);
+        } else {
+            ps.removeUser(userId);
+        }
+        if (!ps.save()) {
+            if (oldStateCopy != null) {
+                ps.userState.put(userId, oldStateCopy);
+            } else {
+                ps.removeUser(userId);
+            }
+            boolean oldSettingsPersisted = ps.save();
+            IOException rollbackError = null;
+            try {
+                mUninstallTransactions.handleSettingsSaveFailure(journal, oldSettingsPersisted);
+            } catch (IOException error) {
+                rollbackError = error;
+            }
+            IllegalStateException failure = uninstallFailure(
+                    "Could not persist per-user uninstall state; recovery may be required",
+                    packageName, userId, null);
+            if (!oldSettingsPersisted) {
+                failure.addSuppressed(new IOException("Could not persist restored package settings"));
+            }
+            if (rollbackError != null) {
+                failure.addSuppressed(rollbackError);
+            }
+            throw failure;
+        }
+        try {
+            journal = mUninstallTransactions.markCommitted(journal);
+        } catch (IOException error) {
+            try {
+                recoverUninstallTransactions(packageName);
+            } catch (RuntimeException recoveryError) {
+                error.addSuppressed(recoveryError);
+            }
+            throw uninstallFailure("Package settings were saved but uninstall commit needs recovery",
+                    packageName, userId, error);
+        }
+        finishCommittedUninstall(journal, packageName, false, userId);
+        return true;
     }
 
     @Override
     public void uninstallPackage(String packageName) {
         synchronized (mInstallLock) {
+            recoverUninstallTransactions(packageName);
             synchronized (mPackages) {
                 BPackageSettings ps = mPackages.get(packageName);
-                if (ps == null)
+                if (ps == null) {
                     return;
+                }
                 BProcessManagerService.get().killAllByPackageName(packageName);
-                    for (Integer userId : ps.getUserIds()) {
-                        int i = BPackageInstallerService.get().uninstallPackageAsUser(ps, true, userId);
-                        if (i < 0) {
-                            continue;
-                        }
-                        onPackageUninstalled(packageName, true, userId);
+                List<Integer> userIds = ps.getUserIds();
+                List<UninstallTransactionManager.PathSpec> paths = new ArrayList<>();
+                for (Integer userId : userIds) {
+                    if (userId >= 0) {
+                        paths.addAll(userUninstallPaths(packageName, userId, false));
                     }
-                mSettings.removePackage(packageName);
-                mComponentResolver.removeAllComponents(ps.pkg);
+                }
+                paths.add(new UninstallTransactionManager.PathSpec(
+                        UninstallTransactionManager.Role.APP, -1,
+                        BEnvironment.getAppDir(packageName)));
+
+                UninstallTransactionManager.Journal journal;
+                try {
+                    journal = mUninstallTransactions.prepare(packageName,
+                            UninstallTransactionManager.Kind.FULL, -1, true, false,
+                            userIds, paths);
+                    journal = mUninstallTransactions.stage(journal);
+                } catch (IOException error) {
+                    throw uninstallFailure("Could not stage full uninstall", packageName, -1, error);
+                }
+                try {
+                    journal = mUninstallTransactions.markCommitting(journal);
+                } catch (IOException error) {
+                    rollbackUninstallBeforeCommit(journal, error, packageName, -1);
+                }
+                try {
+                    journal = mUninstallTransactions.markCommitted(journal);
+                } catch (IOException error) {
+                    try {
+                        recoverUninstallTransactions(packageName);
+                    } catch (RuntimeException recoveryError) {
+                        error.addSuppressed(recoveryError);
+                    }
+                    throw uninstallFailure("Could not durably commit full uninstall; recovery is required",
+                            packageName, -1, error);
+                }
+                finishCommittedUninstall(journal, packageName, true, -1);
             }
         }
     }
 
+    private List<UninstallTransactionManager.PathSpec> userUninstallPaths(
+            String packageName, int userId, boolean includeAppDirectory) {
+        List<UninstallTransactionManager.PathSpec> paths = new ArrayList<>();
+        paths.add(new UninstallTransactionManager.PathSpec(UninstallTransactionManager.Role.CE,
+                userId, BEnvironment.getDataDir(packageName, userId)));
+        paths.add(new UninstallTransactionManager.PathSpec(UninstallTransactionManager.Role.DE,
+                userId, BEnvironment.getDeDataDir(packageName, userId)));
+        paths.add(new UninstallTransactionManager.PathSpec(UninstallTransactionManager.Role.EXTERNAL,
+                userId, BEnvironment.getExternalDataDir(packageName, userId)));
+        paths.add(new UninstallTransactionManager.PathSpec(UninstallTransactionManager.Role.OBB,
+                userId, BEnvironment.getExternalObbDir(packageName, userId)));
+        if (includeAppDirectory) {
+            paths.add(new UninstallTransactionManager.PathSpec(UninstallTransactionManager.Role.APP,
+                    -1, BEnvironment.getAppDir(packageName)));
+        }
+        return paths;
+    }
+
+    private void rollbackUninstallBeforeCommit(UninstallTransactionManager.Journal journal,
+                                              IOException cause, String packageName, int userId) {
+        try {
+            mUninstallTransactions.rollback(journal);
+        } catch (IOException rollbackError) {
+            cause.addSuppressed(rollbackError);
+        }
+        throw uninstallFailure("Could not prepare uninstall commit", packageName, userId, cause);
+    }
+
+    private IllegalStateException uninstallFailure(String action, String packageName, int userId,
+                                                   Throwable cause) {
+        String message = action + " for " + packageName
+                + (userId >= 0 ? " user " + userId : "");
+        return cause == null ? new IllegalStateException(message)
+                : new IllegalStateException(message, cause);
+    }
+
+    private void finishCommittedUninstall(UninstallTransactionManager.Journal journal,
+                                          String packageName, boolean removeApp, int userId) {
+        applyCommittedUninstall(journal);
+        try {
+            mUninstallTransactions.finishAfterCommittedCallback(journal, () -> {
+                if (journal.kind == UninstallTransactionManager.Kind.FULL) {
+                    for (Integer installedUserId : journal.userIds) {
+                        if (installedUserId >= 0) {
+                            deletePackageNotifications(packageName, installedUserId);
+                        }
+                        onPackageUninstalled(packageName, true, installedUserId);
+                    }
+                } else {
+                    onPackageUninstalled(packageName, removeApp, userId);
+                }
+            });
+        } catch (IOException cleanupFailure) {
+            throw uninstallFailure("Uninstall committed but quarantine cleanup will be retried",
+                    packageName, userId, cleanupFailure);
+        }
+    }
+
+    private void applyCommittedUninstall(UninstallTransactionManager.Journal journal) {
+        String packageName = journal.packageName;
+        if (journal.kind == UninstallTransactionManager.Kind.FULL || journal.removeApp) {
+            synchronized (mPackages) {
+                BPackageSettings packageSettings = mPackages.get(packageName);
+                mSettings.removePackage(packageName);
+                if (packageSettings != null) {
+                    mComponentResolver.removeAllComponents(packageSettings.pkg);
+                }
+            }
+            if (!mEnabledSettings.removePackage(packageName)) {
+                throw new IllegalStateException("Uninstall committed but enabled-state cleanup failed for "
+                        + packageName);
+            }
+            for (Integer userId : journal.userIds) {
+                if (userId >= 0) {
+                    deletePackageNotifications(packageName, userId);
+                }
+            }
+        } else {
+            if (!mEnabledSettings.removePackageForUser(packageName, journal.targetUserId)) {
+                throw new IllegalStateException("Uninstall committed but enabled-state cleanup failed for "
+                        + packageName + " user " + journal.targetUserId);
+            }
+            deletePackageNotifications(packageName, journal.targetUserId);
+        }
+    }
+
+    private void recoverUninstallTransactions() {
+        try {
+            mUninstallTransactions.recover(this::isPersistedUninstallCommitted,
+                    this::applyRecoveredUninstall);
+        } catch (IOException error) {
+            throw new IllegalStateException("Could not recover package uninstall transactions before package scan",
+                    error);
+        }
+    }
+
+    private void recoverUninstallTransactions(String packageName) {
+        try {
+            mUninstallTransactions.recoverPackage(packageName,
+                    this::isPersistedUninstallCommitted, this::applyRecoveredUninstall);
+            if (mUninstallTransactions.hasUnresolved(packageName)) {
+                throw new IOException("Uninstall transaction remains unresolved for " + packageName);
+            }
+        } catch (IOException error) {
+            throw new IllegalStateException("Could not recover uninstall transaction for "
+                    + packageName + "; package operation is blocked", error);
+        }
+    }
+
+    private void applyRecoveredUninstall(UninstallTransactionManager.Journal journal) {
+        applyCommittedUninstall(journal);
+        if (journal.kind == UninstallTransactionManager.Kind.FULL) {
+            for (Integer userId : journal.userIds) {
+                onPackageUninstalled(journal.packageName, true, userId);
+            }
+        } else {
+            onPackageUninstalled(journal.packageName, journal.removeApp, journal.targetUserId);
+        }
+    }
+
+    private boolean isPersistedUninstallCommitted(UninstallTransactionManager.Journal journal)
+            throws IOException {
+        File packageConf = BEnvironment.getPackageConf(journal.packageName);
+        File packageBackup = new File(packageConf.getPath() + ".bak");
+        if ((!packageConf.exists() && !packageBackup.exists())
+                || (packageConf.exists() && !isRegularFileWithoutSymlinks(packageConf))
+                || (packageBackup.exists() && !isRegularFileWithoutSymlinks(packageBackup))) {
+            throw new IOException("Package settings are unavailable or unsafe during uninstall recovery: "
+                    + journal.packageName);
+        }
+        Parcel parcel = Parcel.obtain();
+        try {
+            byte[] settingsBytes;
+            try (InputStream settingsInput = new AtomicFile(packageConf).openRead()) {
+                settingsBytes = BzFileUtils.toByteArray(settingsInput);
+            }
+            if (settingsBytes == null || settingsBytes.length == 0) {
+                throw new IOException("Package settings are empty during uninstall recovery: "
+                        + journal.packageName);
+            }
+            parcel.unmarshall(settingsBytes, 0, settingsBytes.length);
+            parcel.setDataPosition(0);
+            BPackageSettings packageSettings = new BPackageSettings(parcel);
+            if (packageSettings.pkg == null
+                    || !journal.packageName.equals(packageSettings.pkg.packageName)) {
+                throw new IOException("Package settings do not match uninstall journal for "
+                        + journal.packageName);
+            }
+            BPackageUserState persistedState = packageSettings.userState.get(journal.targetUserId);
+            if (journal.disableUserState) {
+                return persistedState != null && !persistedState.installed && persistedState.stopped;
+            }
+            return persistedState == null;
+        } catch (RuntimeException error) {
+            throw new IOException("Could not inspect persisted uninstall state for "
+                    + journal.packageName, error);
+        } finally {
+            parcel.recycle();
+        }
+    }
+
+    private void validateUninstallJournal(UninstallTransactionManager.Journal journal)
+            throws IOException {
+        UninstallTransactionManager.validateEntrySchema(journal.journalVersion, journal.kind,
+                journal.targetUserId, journal.removeApp, journal.userIds, journal.entries);
+        if (!isSafePackageName(journal.packageName)) {
+            throw new IOException("Invalid package name in uninstall journal: " + journal.packageName);
+        }
+        Map<String, File> expected = new HashMap<>();
+        if (journal.kind == UninstallTransactionManager.Kind.USER) {
+            if (journal.targetUserId < 0 || journal.disableUserState && journal.removeApp) {
+                throw new IOException("Invalid per-user uninstall journal for " + journal.packageName);
+            }
+            addExpectedUserPaths(expected, journal.packageName, journal.targetUserId,
+                    journal.journalVersion);
+            if (journal.removeApp) {
+                expected.put(pathKey(UninstallTransactionManager.Role.APP, -1),
+                        BEnvironment.getAppDir(journal.packageName));
+            }
+        } else {
+            if (journal.targetUserId >= 0 || !journal.removeApp || journal.disableUserState) {
+                throw new IOException("Invalid full uninstall journal for " + journal.packageName);
+            }
+            Set<Integer> users = new HashSet<>();
+            for (Integer userId : journal.userIds) {
+                if (userId >= 0) {
+                    if (!users.add(userId)) {
+                        throw new IOException("Duplicate user in uninstall journal: " + userId);
+                    }
+                    addExpectedUserPaths(expected, journal.packageName, userId,
+                            journal.journalVersion);
+                }
+            }
+            expected.put(pathKey(UninstallTransactionManager.Role.APP, -1),
+                    BEnvironment.getAppDir(journal.packageName));
+        }
+        Set<Integer> trackedUsers = new HashSet<>();
+        for (Integer userId : journal.userIds) {
+            if (userId < BUserHandle.USER_ALL || !trackedUsers.add(userId)) {
+                throw new IOException("Invalid or duplicate user in uninstall journal: " + userId);
+            }
+        }
+
+        Set<String> found = new HashSet<>();
+        for (UninstallTransactionManager.Entry entry : journal.entries) {
+            String key = pathKey(entry.role, entry.userId);
+            File source = expected.get(key);
+            if (source == null || !found.add(key)) {
+                throw new IOException("Unexpected uninstall path in journal for " + journal.packageName);
+            }
+            File absoluteSource = source.getAbsoluteFile();
+            File quarantine = new File(absoluteSource.getParentFile(), ".blackbox-uninstall-"
+                    + journal.transactionId + "-" + absoluteSource.getName());
+            if (!entry.sourcePath.equals(absoluteSource.getPath())
+                    || !entry.quarantinePath.equals(quarantine.getPath())
+                    || !absoluteSource.getPath().equals(absoluteSource.getCanonicalPath())
+                    || !quarantine.getPath().equals(quarantine.getCanonicalPath())) {
+                throw new IOException("Unsafe uninstall journal path for " + journal.packageName);
+            }
+        }
+        if (!found.equals(expected.keySet())) {
+            throw new IOException("Incomplete uninstall journal paths for " + journal.packageName);
+        }
+    }
+
+    private void addExpectedUserPaths(Map<String, File> expected, String packageName, int userId,
+                                      int journalVersion) {
+        expected.put(pathKey(UninstallTransactionManager.Role.CE, userId),
+                BEnvironment.getDataDir(packageName, userId));
+        expected.put(pathKey(UninstallTransactionManager.Role.DE, userId),
+                BEnvironment.getDeDataDir(packageName, userId));
+        expected.put(pathKey(UninstallTransactionManager.Role.EXTERNAL, userId),
+                BEnvironment.getExternalDataDir(packageName, userId));
+        if (journalVersion >= UninstallTransactionManager.JOURNAL_VERSION) {
+            expected.put(pathKey(UninstallTransactionManager.Role.OBB, userId),
+                    BEnvironment.getExternalObbDir(packageName, userId));
+        }
+    }
+
+    private String pathKey(UninstallTransactionManager.Role role, int userId) {
+        return role.name() + ":" + userId;
+    }
+
+    private boolean isSafePackageName(String packageName) {
+        if (TextUtils.isEmpty(packageName)) {
+            return false;
+        }
+        for (int i = 0; i < packageName.length(); i++) {
+            char value = packageName.charAt(i);
+            if (!(value >= 'a' && value <= 'z') && !(value >= 'A' && value <= 'Z')
+                    && !(value >= '0' && value <= '9') && value != '.' && value != '_') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     @Override
     public void clearPackage(String packageName, int userId) {
-        if (!isInstalled(packageName, userId)) {
+        if (userId < 0) {
             return;
         }
-        BProcessManagerService.get().killPackageAsUser(packageName, userId);
-        BPackageSettings ps = mPackages.get(packageName);
-        if (ps == null)
-            return;
-        int i = BPackageInstallerService.get().clearPackage(ps, userId);
+        synchronized (mInstallLock) {
+            recoverUninstallTransactions(packageName);
+            if (!isInstalled(packageName, userId)) {
+                return;
+            }
+            BProcessManagerService.get().killPackageAsUser(packageName, userId);
+            BPackageSettings ps = mPackages.get(packageName);
+            if (ps == null)
+                return;
+            int i = BPackageInstallerService.get().clearPackage(ps, userId);
+            if (i < 0) {
+                Slog.e(TAG, "Could not clear package data for " + packageName + " user " + userId);
+                throw new IllegalStateException("Could not clear package data for " + packageName
+                        + " user " + userId + " (result=" + i + ")");
+            }
+        }
     }
 
     @Override
@@ -624,16 +1150,67 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public void deleteUser(int userId) throws RemoteException {
-        synchronized (mPackages) {
-            for (BPackageSettings ps : mPackages.values()) {
-                uninstallPackageAsUser(ps.pkg.packageName, userId);
+        if (userId < 0) {
+            return;
+        }
+        synchronized (mInstallLock) {
+            recoverUninstallTransactions();
+            synchronized (mPackages) {
+                for (BPackageSettings ps : new ArrayList<>(mPackages.values())) {
+                    if (!uninstallPackageAsUserLocked(ps.pkg.packageName, userId, true)) {
+                        throw new IllegalStateException("Could not remove package " + ps.pkg.packageName
+                                + " for deleted user " + userId);
+                    }
+                    BPackageSettings current = mPackages.get(ps.pkg.packageName);
+                    if (current != null && current.userState.containsKey(userId)) {
+                        BPackageUserState removedState = current.userState.remove(userId);
+                        if (!current.save()) {
+                            current.userState.put(userId, removedState);
+                            throw new IllegalStateException("Could not clear package state for deleted user "
+                                    + userId + " package " + ps.pkg.packageName);
+                        }
+                    }
+                }
+                if (!mEnabledSettings.removeUser(userId)) {
+                    throw new IllegalStateException("Could not clear enabled states for deleted user "
+                            + userId);
+                }
             }
+        }
+    }
+
+    public boolean isPackageBlockedByUninstallTransaction(String packageName) {
+        if (TextUtils.isEmpty(packageName)) {
+            return true;
+        }
+        try {
+            return mUninstallTransactions.hasUnresolved(packageName);
+        } catch (Exception error) {
+            return true;
+        }
+    }
+
+    @Override
+    public String getPackageRestoreInstallId(String packageName, int userId) {
+        if (!isValidUserId(userId) || isPackageBlockedByUninstallTransaction(packageName)) {
+            return null;
+        }
+        synchronized (mPackages) {
+            BPackageSettings settings = mPackages.get(packageName);
+            if (settings == null || !settings.getInstalled(userId)) {
+                return null;
+            }
+            String restoreInstallId = settings.getRestoreInstallId();
+            return BPackageSettings.isValidRestoreInstallId(restoreInstallId)
+                    ? restoreInstallId : null;
         }
     }
 
     @Override
     public boolean isInstalled(String packageName, int userId) {
-        if (!sUserManager.exists(userId)) return false;
+        if (!isValidUserId(userId) || isPackageBlockedByUninstallTransaction(packageName)) {
+            return false;
+        }
         synchronized (mPackages) {
             BPackageSettings ps = mPackages.get(packageName);
             if (ps == null)
@@ -644,11 +1221,13 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public List<InstalledPackage> getInstalledPackagesAsUser(int userId) {
-        if (!sUserManager.exists(userId)) return Collections.emptyList();
+        if (!isValidUserId(userId)) return Collections.emptyList();
         synchronized (mPackages) {
             List<InstalledPackage> installedPackages = new ArrayList<>();
             for (BPackageSettings ps : mPackages.values()) {
-                if (ps.getInstalled(userId) && !GmsCore.isGoogleAppOrService(ps.pkg.packageName)) {
+                if (ps.getInstalled(userId)
+                        && !isPackageBlockedByUninstallTransaction(ps.pkg.packageName)
+                        && !GmsCore.isGoogleAppOrService(ps.pkg.packageName)) {
                     InstalledPackage installedPackage = new InstalledPackage();
                     installedPackage.userId = userId;
                     installedPackage.packageName = ps.pkg.packageName;
@@ -661,18 +1240,24 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public String[] getPackagesForUid(int uid, int userId) throws RemoteException {
-        if (!sUserManager.exists(userId)) return new String[]{};
+        if (!isValidUserId(userId)) return new String[]{};
+        if (uid < 0) return new String[]{};
+        if (uid >= BUserHandle.PER_USER_RANGE && BUserHandle.getUserId(uid) != userId) {
+            return new String[]{};
+        }
+        int appId = BUserHandle.getAppId(uid);
         synchronized (mPackages) {
             List<String> packages = new ArrayList<>();
             for (BPackageSettings ps : mPackages.values()) {
                 String packageName = ps.pkg.packageName;
-                if (ps.getInstalled(userId) && getAppId(packageName) == uid) {
+                if (ps.getInstalled(userId) && getAppId(packageName) == appId) {
                     packages.add(packageName);
                 }
             }
             if (packages.isEmpty()) {
                 ProcessRecord processByPid = BProcessManagerService.get().findProcessByPid(getCallingPid());
-                if (processByPid != null) {
+                if (processByPid != null && processByPid.userId == userId
+                        && processByPid.buid == appId) {
                     packages.add(processByPid.getPackageName());
                 }
             }
@@ -680,18 +1265,42 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         }
     }
 
-    private InstallResult installPackageAsUserLocked(String file, InstallOption option, int userId) {
+    private InstallResult installPackageAsUserLocked(String file, InstallOption option, int userId,
+                                                      String restoreInstallId) {
         long l = System.currentTimeMillis();
         InstallResult result = new InstallResult();
         File apkFile = null;
         File stagedFile = null;
         File extractedDir = null;
+        File packageToParse = null;
+        File packageDir = null;
+        File packageBackup = null;
         List<File> selectedSplits = null;
+        String installingPackageName = null;
+        BPackageSettings previousSettings = null;
+        Map<Integer, BPackageUserState> previousUserStates = null;
+        PackageEnabledStateSnapshot enabledStateSnapshot = null;
+        BPackageSettings installingSettings = null;
+        boolean packageBackupCreated = false;
+        boolean installFilesTouched = false;
+        boolean packageSettingsPublished = false;
+        boolean componentResolverTouched = false;
+        boolean packageInstallCommitted = false;
+        boolean packageRollbackIncomplete = false;
+        boolean enabledStateTransactionStarted = false;
+        boolean appIdRegistryJournalActive = false;
+        AppIdRegistrySnapshot<SharedUserSetting> appIdRegistrySnapshot = null;
+        if (option == null) {
+            return result.installError("Install options are required.");
+        }
+        if (TextUtils.isEmpty(file)) {
+            return result.installError("Install source is empty.");
+        }
         try {
             Slog.i(TAG, "installPackageAsUserLocked: userId=" + userId
                     + " uriFile=" + option.isFlag(InstallOption.FLAG_URI_FILE)
                     + " file=" + file);
-            if (!sUserManager.exists(userId)) {
+            if (!isValidUserId(userId)) {
                 sUserManager.createUser(userId);
             }
             if (option.isFlag(InstallOption.FLAG_URI_FILE)) {
@@ -704,7 +1313,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                 if (inputStream == null) {
                     return result.installError("openInputStream returned null for uri: " + file);
                 }
-                BzFileUtils.copyFile(inputStream, stagedFile);
+                BzFileUtils.copyFileOrThrow(inputStream, stagedFile);
             } else {
                 stagedFile = new File(file);
             }
@@ -713,11 +1322,14 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                 return result.installError("install source is null");
             }
 
-            if (isApksBundle(stagedFile)) {
+            if (ApksBundleExtractor.isBundle(stagedFile)) {
+                if (option.isFlag(InstallOption.FLAG_SYSTEM)) {
+                    return result.installError("Split APK bundles cannot be installed as system packages.");
+                }
                 extractedDir = new File(BEnvironment.getCacheDir(), "apks_" + UUID.randomUUID());
                 BzFileUtils.mkdirs(extractedDir);
 
-                List<File> extractedApks = extractApksBundle(stagedFile, extractedDir);
+                List<File> extractedApks = ApksBundleExtractor.extract(stagedFile, extractedDir);
                 if (extractedApks == null || extractedApks.isEmpty()) {
                     return result.installError("APKS bundle: no APK files found");
                 }
@@ -728,6 +1340,21 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                 }
 
                 selectedSplits = selectSplitApks(extractedApks, apkFile, BlackBoxCore.is64Bit());
+                if (selectedSplits == null) {
+                    return result.installError("APKS bundle: could not select compatible splits");
+                }
+                File selectedPackageDir = new File(extractedDir, "selected");
+                BzFileUtils.mkdirs(selectedPackageDir);
+                BzFileUtils.copyFile(apkFile, new File(selectedPackageDir, apkFile.getName()));
+                for (File split : selectedSplits) {
+                    if (split == null || !split.isFile()) {
+                        return result.installError("APKS bundle: selected split is missing");
+                    }
+                    BzFileUtils.copyFile(split, new File(selectedPackageDir, split.getName()));
+                }
+                packageToParse = selectedPackageDir;
+                // Parsed split paths point into the staging directory, so persist them with the app.
+                option.flags |= InstallOption.FLAG_STORAGE;
                 StringBuilder splitNames = new StringBuilder();
                 if (selectedSplits != null) {
                     for (File s : selectedSplits) {
@@ -741,6 +1368,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                         + " [" + splitNames + "]");
             } else {
                 apkFile = stagedFile;
+                packageToParse = apkFile;
             }
 
 
@@ -751,9 +1379,15 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
             
             String packageName = packageArchiveInfo.packageName;
+            installingPackageName = packageName;
+            recoverUninstallTransactions(packageName);
             String hostPackageName = BlackBoxCore.getHostPkg();
             if (packageName.equals(hostPackageName)) {
                 return result.installError("Cannot clone BlackBox app from within BlackBox. This would create infinite recursion and is not allowed for security reasons.");
+            }
+            if (!recoverInterruptedPackageInstall(packageName)) {
+                return result.installError("Could not recover the previous installation for "
+                        + packageName + "; its package files were left untouched. Retry after recovery succeeds.");
             }
             
             
@@ -763,59 +1397,324 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                 Slog.w(TAG, "Installing potentially BlackBox-related app: " + packageName + ". Proceed with caution.");
             }
 
-            boolean support = AbiUtils.isSupport(apkFile);
+            ApplicationInfo hostApplicationInfo = null;
+            String[] splitApkPaths = null;
+            if (option.isFlag(InstallOption.FLAG_SYSTEM)) {
+                try {
+                    hostApplicationInfo = BlackBoxCore.getPackageManager()
+                            .getApplicationInfo(packageName, 0);
+                    splitApkPaths = hostApplicationInfo.splitSourceDirs;
+                } catch (PackageManager.NameNotFoundException e) {
+                    return result.installError(packageName,
+                            "The host app is no longer installed; refresh the installed-app list and retry.");
+                }
+            } else if (selectedSplits != null && !selectedSplits.isEmpty()) {
+                splitApkPaths = new String[selectedSplits.size()];
+                for (int i = 0; i < selectedSplits.size(); i++) {
+                    splitApkPaths[i] = selectedSplits.get(i).getAbsolutePath();
+                }
+            }
+
+            boolean support = AbiUtils.isSupportPackage(apkFile, splitApkPaths);
             if (!support) {
                 String msg = packageArchiveInfo.applicationInfo.loadLabel(BlackBoxCore.getPackageManager()) + "[" + packageArchiveInfo.packageName + "]";
                 return result.installError(packageArchiveInfo.packageName,
                         msg + "\n" + (BlackBoxCore.is64Bit() ? "The box does not support 32-bit Application" : "The box does not support 64-bit Application"));
             }
-            PackageParser.Package aPackage = parserApk(apkFile.getAbsolutePath());
+            PackageParser.Package aPackage = parserApk(packageToParse.getAbsolutePath());
             if (aPackage == null) {
                 return result.installError("parser apk error.");
             }
+            if (aPackage.applicationInfo != null && selectedSplits != null
+                    && !selectedSplits.isEmpty()) {
+                int parserSplitCount = aPackage.applicationInfo.splitSourceDirs == null
+                        ? 0 : aPackage.applicationInfo.splitSourceDirs.length;
+                aPackage.applicationInfo.splitSourceDirs = ApksSplitSourcePaths.resolve(
+                        selectedSplits, aPackage.applicationInfo.splitSourceDirs);
+                aPackage.applicationInfo.splitPublicSourceDirs =
+                        aPackage.applicationInfo.splitSourceDirs.clone();
+                Slog.i(TAG, "APKS bundle split handoff: package=" + aPackage.packageName
+                        + " selected=" + selectedSplits.size()
+                        + " parser=" + parserSplitCount
+                        + " nativeAndCodeInputs=" + aPackage.applicationInfo.splitSourceDirs.length);
+            }
             result.packageName = aPackage.packageName;
 
-            if (selectedSplits != null && !selectedSplits.isEmpty()) {
-                ArrayList<String> splitPaths = new ArrayList<>();
-                ArrayList<String> splitNames = new ArrayList<>();
-                for (File split : selectedSplits) {
-                    if (split == null || !split.exists()) {
-                        continue;
-                    }
-                    splitPaths.add(split.getAbsolutePath());
-                    splitNames.add(stripApkExtension(split.getName()));
-                }
-                if (!splitPaths.isEmpty()) {
-                    aPackage.applicationInfo.splitSourceDirs = splitPaths.toArray(new String[0]);
-                    aPackage.applicationInfo.splitPublicSourceDirs = aPackage.applicationInfo.splitSourceDirs;
-                    aPackage.applicationInfo.splitNames = splitNames.toArray(new String[0]);
-                }
-            }
-
             if (option.isFlag(InstallOption.FLAG_SYSTEM)) {
-                aPackage.applicationInfo = BlackBoxCore.getPackageManager().getPackageInfo(aPackage.packageName, 0).applicationInfo;
+                aPackage.applicationInfo = hostApplicationInfo;
             }
-            BPackageSettings bPackageSettings = mSettings.getPackageLPw(aPackage.packageName, aPackage, option);
+            synchronized (mPackages) {
+                previousSettings = mPackages.get(aPackage.packageName);
+                if (previousSettings != null) {
+                    previousUserStates = copyUserStates(previousSettings.userState);
+                }
+            }
+            if (previousSettings == null) {
+                enabledStateSnapshot = mEnabledSettings.snapshotPackageOverrides(
+                        aPackage.packageName, null);
+            } else if (!previousSettings.getInstalled(userId)) {
+                enabledStateSnapshot = mEnabledSettings.snapshotPackageOverrides(
+                        aPackage.packageName, userId);
+            }
+            if (enabledStateSnapshot != null) {
+                if (!mEnabledSettings.beginInstallTransaction(enabledStateSnapshot, userId)) {
+                    return result.installError("Could not persist enabled-state recovery data for "
+                            + aPackage.packageName + "; installation was not started.");
+                }
+                enabledStateTransactionStarted = true;
+            }
+            BPackageSettings bPackageSettings;
+            appIdRegistrySnapshot = mSettings.snapshotAppIdRegistryLPw();
+            if (previousSettings == null) {
+                    boolean packageDirectoryExistedBefore = BEnvironment.getAppDir(
+                            aPackage.packageName).exists();
+                mSettings.beginFirstInstallAppIdTransaction(
+                        aPackage.packageName, aPackage.mSharedUserId, userId,
+                        packageDirectoryExistedBefore);
+                appIdRegistryJournalActive = true;
+            }
+            bPackageSettings = mSettings.getPackageLPw(aPackage.packageName, aPackage, option);
+            bPackageSettings.setRestoreInstallId(restoreInstallId);
+            installingSettings = bPackageSettings;
 
             
             BProcessManagerService.get().killPackageAsUser(aPackage.packageName, userId);
 
+            packageDir = BEnvironment.getAppDir(aPackage.packageName);
+            if (packageDir.exists()) {
+                BzFileUtils.mkdirs(BEnvironment.getCacheDir());
+                packageBackup = new File(BEnvironment.getCacheDir(),
+                        "install_backup_" + aPackage.packageName + "_" + UUID.randomUUID());
+                if (packageBackup.exists()) {
+                    return result.installError("Could not preserve the existing package files.");
+                }
+                try {
+                    packageDir.renameTo(packageBackup);
+                } catch (Throwable renameError) {
+                    Slog.w(TAG, "Could not move existing package files to backup: "
+                            + packageBackup.getAbsolutePath(), renameError);
+                }
+                if (packageDir.exists() || !packageBackup.exists()) {
+                    return result.installError("Could not preserve the existing package files.");
+                }
+                packageBackupCreated = true;
+                mInstallRecoveryComplete = false;
+                if (!packageBackup.setLastModified(System.currentTimeMillis())) {
+                    Slog.w(TAG, "Could not record package backup ordering time: "
+                            + packageBackup.getAbsolutePath());
+                }
+            }
+
+            installFilesTouched = true;
             int i = BPackageInstallerService.get().installPackageAsUser(bPackageSettings, userId);
             if (i < 0) {
                 return result.installError("install apk error.");
             }
             synchronized (mPackages) {
                 bPackageSettings.setInstalled(true, userId);
-                bPackageSettings.save();
+                if (!bPackageSettings.save()) {
+                    return result.installError("Could not persist installed package settings.");
+                }
+                mPackages.put(aPackage.packageName, bPackageSettings);
+                packageSettingsPublished = true;
             }
-            mComponentResolver.removeAllComponents(bPackageSettings.pkg);
+            if (!bPackageSettings.getInstalled(userId)) {
+                return result.installError("Installed package settings could not be loaded.");
+            }
+            if (!isUsablePackageDirectory(aPackage.packageName, packageDir)) {
+                return result.installError("Installed package settings or code files could not be verified.");
+            }
+            componentResolverTouched = true;
+            if (previousSettings != null) {
+                mComponentResolver.removeAllComponents(previousSettings.pkg);
+            }
             mComponentResolver.addAllComponents(bPackageSettings.pkg);
-            mSettings.scanPackage(aPackage.packageName);
-            onPackageInstalled(bPackageSettings.pkg.packageName, userId);
+            if (!clearStaleEnabledStatesBeforeInstall(
+                    aPackage.packageName, previousSettings, userId)) {
+                return result.installError(
+                        "Could not clear stale enabled settings for " + aPackage.packageName);
+            }
+            if (enabledStateTransactionStarted && !mEnabledSettings.finishInstallTransaction()) {
+                return result.installError("Could not clear enabled-state recovery data for "
+                        + aPackage.packageName);
+            }
+            enabledStateTransactionStarted = false;
+            packageInstallCommitted = true;
+            if (appIdRegistryJournalActive) {
+                if (!mSettings.clearFirstInstallAppIdTransaction()) {
+                    Slog.e(TAG, "Could not clear committed first-install AppId journal for "
+                            + aPackage.packageName + "; startup recovery will verify package settings");
+                } else {
+                    appIdRegistryJournalActive = false;
+                }
+            }
+            if (packageBackupCreated) {
+                try {
+                    BzFileUtils.deleteDir(packageBackup);
+                } catch (Throwable cleanupError) {
+                    Slog.w(TAG, "Package installed, but its previous files could not be cleaned up; startup recovery will retry: "
+                            + packageBackup.getAbsolutePath(), cleanupError);
+                }
+                if (!packageBackup.exists()) {
+                    packageBackupCreated = false;
+                } else {
+                    Slog.w(TAG, "Package installed, but its previous files remain for startup cleanup: "
+                            + packageBackup.getAbsolutePath());
+                }
+            }
+            try {
+                onPackageInstalled(bPackageSettings.pkg.packageName, userId);
+            } catch (Throwable monitorError) {
+                Slog.w(TAG, "Package installed, but a package monitor failed", monitorError);
+            }
             return result;
         } catch (Throwable t) {
             t.printStackTrace();
+            result.installError(TextUtils.isEmpty(t.getMessage()) ? "Failed to install package." : t.getMessage());
         } finally {
+            if (!packageInstallCommitted) {
+                if (appIdRegistryJournalActive) {
+                    try {
+                        mSettings.markFirstInstallAppIdTransactionAborting();
+                    } catch (Throwable journalError) {
+                        Slog.e(TAG, "Could not mark first-install AppId journal as aborting for "
+                                + installingPackageName, journalError);
+                    }
+                }
+                try {
+                    if (packageBackupCreated && packageBackup != null) {
+                        if (!packageBackup.exists()) {
+                            String backupPath = packageBackup.getAbsolutePath();
+                            Slog.e(TAG, "Could not restore package files after failed install; old package backup is missing at "
+                                    + backupPath);
+                            packageRollbackIncomplete = true;
+                        } else if (!deleteDirectoryAndVerify(packageDir)) {
+                            String backupPath = packageBackup.getAbsolutePath();
+                            Slog.e(TAG, "Could not remove partial package files after failed install; old package backup is retained at "
+                                    + backupPath);
+                            packageRollbackIncomplete = true;
+                        } else {
+                            if (InstallBackupRecovery.renameWithRetry(packageBackup, packageDir)) {
+                                packageBackupCreated = false;
+                            } else {
+                                mInstallRecoveryComplete = false;
+                                packageRollbackIncomplete = true;
+                            }
+                        }
+                    } else if (installFilesTouched && packageDir != null
+                            && !deleteDirectoryAndVerify(packageDir)) {
+                        Slog.e(TAG, "Could not remove partial package files after failed install: " + packageDir);
+                        packageRollbackIncomplete = true;
+                        result.installError("Rollback was incomplete; partial package files remain at "
+                                + packageDir.getAbsolutePath());
+                    }
+
+                    if (previousSettings != null && previousUserStates != null) {
+                        previousSettings.userState = previousUserStates;
+                        if (installingSettings != null) {
+                            installingSettings.userState = previousUserStates;
+                        }
+                    }
+                    if (packageSettingsPublished) {
+                        synchronized (mPackages) {
+                            if (previousSettings != null) {
+                                mPackages.put(previousSettings.pkg.packageName, previousSettings);
+                            } else if (installingPackageName != null) {
+                                mPackages.remove(installingPackageName);
+                            }
+                        }
+                    }
+                    if (componentResolverTouched && installingSettings != null) {
+                        mComponentResolver.removeAllComponents(installingSettings.pkg);
+                        if (previousSettings != null) {
+                            mComponentResolver.addAllComponents(previousSettings.pkg);
+                        }
+                    }
+                } catch (Throwable rollbackError) {
+                    if (packageBackup != null && packageBackup.exists()) {
+                        String backupPath = packageBackup.getAbsolutePath();
+                        Slog.e(TAG, "Could not fully roll back failed package install; old package backup is retained at "
+                                + backupPath, rollbackError);
+                        result.installError("Rollback was incomplete; the old package backup is retained at "
+                                + backupPath);
+                    } else {
+                        Slog.e(TAG, "Could not fully roll back failed package install: " + installingPackageName,
+                                rollbackError);
+                    }
+                }
+                if (enabledStateTransactionStarted && enabledStateSnapshot != null) {
+                    String rollbackFailure = "Could not restore enabled-state overrides for "
+                            + installingPackageName;
+                    try {
+                        if (!mEnabledSettings.rollbackInstallTransaction(enabledStateSnapshot)) {
+                            Slog.e(TAG, rollbackFailure);
+                            result.installError(TextUtils.isEmpty(result.msg)
+                                    ? rollbackFailure : result.msg + "\n" + rollbackFailure);
+                        }
+                    } catch (Throwable enabledStateRollbackError) {
+                        Slog.e(TAG, rollbackFailure, enabledStateRollbackError);
+                        result.installError(TextUtils.isEmpty(result.msg)
+                                ? rollbackFailure : result.msg + "\n" + rollbackFailure);
+                    }
+                }
+                if (packageRollbackIncomplete && packageBackup != null && packageBackup.exists()
+                        && packageDir != null && !packageDir.exists()) {
+                    try {
+                        mInstallRecoveryComplete = false;
+                        recoverInterruptedPackageInstalls();
+                        if (!packageBackup.exists() && packageDir.exists()) {
+                            packageBackupCreated = false;
+                            packageRollbackIncomplete = false;
+                        }
+                    } catch (Throwable recoveryError) {
+                        Slog.e(TAG, "Could not immediately recover package files after failed install: "
+                                + installingPackageName, recoveryError);
+                    }
+                }
+                try {
+                    if (appIdRegistrySnapshot != null) {
+                        boolean registryRestored = mSettings.restoreAppIdRegistryLPw(appIdRegistrySnapshot);
+                        if (!registryRestored) {
+                            Slog.e(TAG, "AppId registry rollback was not fully persisted after failed install: "
+                                    + installingPackageName);
+                        } else if (appIdRegistryJournalActive) {
+                            if (packageRollbackIncomplete) {
+                                Slog.e(TAG, "Retaining first-install AppId journal until package rollback completes for "
+                                        + installingPackageName);
+                            } else if (!mSettings.clearFirstInstallAppIdTransaction()) {
+                                Slog.e(TAG, "Could not clear rolled-back first-install AppId journal for "
+                                        + installingPackageName);
+                            } else {
+                                appIdRegistryJournalActive = false;
+                            }
+                        }
+                    }
+                } catch (Throwable registryRollbackError) {
+                    Slog.e(TAG, "Could not fully roll back AppId registry after failed package install: "
+                            + installingPackageName, registryRollbackError);
+                }
+                if (packageRollbackIncomplete) {
+                    if (packageBackup == null && packageDir != null) {
+                        Slog.e(TAG, "Could not remove partial package files after failed install: " + packageDir);
+                        result.installError("Rollback was incomplete; partial package files may remain at "
+                                + packageDir.getAbsolutePath());
+                    } else if (packageBackup == null || !packageBackup.exists()) {
+                        String backupPath = packageBackup == null
+                                ? "unknown" : packageBackup.getAbsolutePath();
+                        Slog.e(TAG, "Could not restore package files after failed install; backup is missing at "
+                                + backupPath);
+                        result.installError("Rollback was incomplete; the old package backup is missing at "
+                                + backupPath);
+                    } else {
+                        String backupPath = packageBackup == null
+                                ? "unknown" : packageBackup.getAbsolutePath();
+                        Slog.e(TAG, "Could not fully restore package files after failed install; backup path: "
+                                + backupPath);
+                        result.installError("Rollback was incomplete; the old package backup is retained at "
+                                + backupPath);
+                    }
+                }
+            }
             if (stagedFile != null && option.isFlag(InstallOption.FLAG_URI_FILE)) {
                 BzFileUtils.deleteDir(stagedFile);
             }
@@ -825,6 +1724,47 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
             Slog.d(TAG, "install finish: " + (System.currentTimeMillis() - l) + "ms");
         }
         return result;
+    }
+
+    private boolean deleteDirectoryAndVerify(File directory) {
+        if (directory == null) {
+            return true;
+        }
+        try {
+            BzFileUtils.deleteDir(directory);
+        } catch (Throwable deleteError) {
+            Slog.w(TAG, "Could not delete package directory: " + directory, deleteError);
+        }
+        return !directory.exists() && !pathExistsAsSymlink(directory);
+    }
+
+    private boolean pathExistsAsSymlink(File path) {
+        try {
+            return BzFileUtils.isSymlink(path);
+        } catch (Throwable statusError) {
+            Slog.w(TAG, "Could not verify package path after cleanup: " + path, statusError);
+            return true;
+        }
+    }
+
+    private boolean clearStaleEnabledStatesBeforeInstall(String packageName,
+                                                         BPackageSettings previousSettings,
+                                                         int userId) {
+        if (previousSettings == null) {
+            return mEnabledSettings.removePackage(packageName);
+        }
+        if (!previousSettings.getInstalled(userId)) {
+            return mEnabledSettings.removePackageForUser(packageName, userId);
+        }
+        return true;
+    }
+
+    private static Map<Integer, BPackageUserState> copyUserStates(Map<Integer, BPackageUserState> states) {
+        Map<Integer, BPackageUserState> copy = new HashMap<>();
+        for (Map.Entry<Integer, BPackageUserState> entry : states.entrySet()) {
+            copy.put(entry.getKey(), new BPackageUserState(entry.getValue()));
+        }
+        return copy;
     }
 
     private String resolveDisplayName(Uri uri) {
@@ -854,63 +1794,6 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                 cursor.close();
             }
         }
-    }
-
-    private static boolean isApksBundle(File file) {
-        if (file == null) return false;
-        String name = file.getName();
-        if (name != null && name.toLowerCase().endsWith(".apks")) {
-            return true;
-        }
-        // Fallback: some document providers strip/rename extensions. Detect by zip content.
-        try (ZipFile zipFile = new ZipFile(file)) {
-            Enumeration<? extends ZipEntry> entries = zipFile.entries();
-            int apkCount = 0;
-            while (entries.hasMoreElements()) {
-                ZipEntry e = entries.nextElement();
-                if (e == null || e.isDirectory()) continue;
-                String n = e.getName();
-                if (n != null && n.toLowerCase().endsWith(".apk")) {
-                    apkCount++;
-                    if (apkCount >= 2) {
-                        return true;
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-            // not zip
-        }
-        return false;
-    }
-
-    private static List<File> extractApksBundle(File apksFile, File outDir) throws Exception {
-        ArrayList<File> extracted = new ArrayList<>();
-        try (ZipFile zipFile = new ZipFile(apksFile)) {
-            Enumeration<? extends ZipEntry> entries = zipFile.entries();
-            while (entries.hasMoreElements()) {
-                ZipEntry entry = entries.nextElement();
-                if (entry == null || entry.isDirectory()) {
-                    continue;
-                }
-                String name = entry.getName();
-                if (TextUtils.isEmpty(name) || !name.toLowerCase().endsWith(".apk")) {
-                    continue;
-                }
-                String safeName = safeZipEntryFileName(name);
-                if (TextUtils.isEmpty(safeName)) {
-                    continue;
-                }
-                File outFile = uniqueApkFile(outDir, safeName);
-                try (InputStream inputStream = zipFile.getInputStream(entry)) {
-                    if (inputStream == null) {
-                        continue;
-                    }
-                    BzFileUtils.copyFile(inputStream, outFile);
-                    extracted.add(outFile);
-                }
-            }
-        }
-        return extracted;
     }
 
     private static File pickBaseApk(List<File> apks) {
@@ -946,174 +1829,114 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         if (apks == null || apks.isEmpty() || baseApk == null) {
             return Collections.emptyList();
         }
-        ArrayList<File> nonBase = new ArrayList<>();
-        for (File f : apks) {
-            if (f == null || f.equals(baseApk)) continue;
-            nonBase.add(f);
-        }
-        if (nonBase.isEmpty()) {
-            return Collections.emptyList();
-        }
-
-        // Heuristic split selection: pick at most one ABI, one density, one language split.
-        // This mirrors typical Play/AppBundle installs and avoids loading many incompatible splits.
-        File abiSplit = null;
-        File densitySplit = null;
-        File langSplit = null;
-
-        String[] supportedAbis = null;
-        try {
-            supportedAbis = android.os.Build.SUPPORTED_ABIS;
-        } catch (Throwable ignored) {
-        }
-
-        String bestAbiKey = null;
-        if (supportedAbis != null) {
-            for (String abi : supportedAbis) {
-                if (abi == null) continue;
-                String a = abi.toLowerCase();
-                if (a.contains("x86") || a.contains("mips")) continue;
-                boolean want64 = is64Bit;
-                boolean isAbi64 = a.contains("64");
-                if (want64 != isAbi64) continue;
-                bestAbiKey = a.replace('-', '_');
-                break;
-            }
-        }
-
-        int densityDpi = 0;
-        try {
-            densityDpi = android.content.res.Resources.getSystem().getDisplayMetrics().densityDpi;
-        } catch (Throwable ignored) {
-        }
-
-        String densityKey = null;
-        if (densityDpi > 0) {
-            if (densityDpi >= 560) densityKey = "xxxhdpi";
-            else if (densityDpi >= 400) densityKey = "xxhdpi";
-            else if (densityDpi >= 280) densityKey = "xhdpi";
-            else if (densityDpi >= 200) densityKey = "hdpi";
-            else densityKey = "mdpi";
-        }
-
-        String lang = null;
-        try {
-            lang = java.util.Locale.getDefault().getLanguage();
-        } catch (Throwable ignored) {
-        }
-
-        // First pass: exact matches.
-        for (File f : nonBase) {
-            String n = f.getName();
-            if (n == null) continue;
-            String lower = n.toLowerCase();
-            if (lower.contains("x86") || lower.contains("x86_64") || lower.contains("mips")) continue;
-
-            if (abiSplit == null && bestAbiKey != null && lower.contains(bestAbiKey)) {
-                // Prefer "config.<abi>.apk" but tolerate other naming.
-                abiSplit = f;
-                continue;
-            }
-            if (densitySplit == null && densityKey != null && lower.contains(densityKey)) {
-                densitySplit = f;
-                continue;
-            }
-            if (langSplit == null && lang != null && !lang.isEmpty() && lower.contains("config." + lang.toLowerCase())) {
-                langSplit = f;
-            }
-        }
-
-        // Fallbacks: pick any matching-arch split if no exact ABI split chosen.
-        if (abiSplit == null) {
-            for (File f : nonBase) {
-                String n = f.getName();
-                if (n == null) continue;
-                String lower = n.toLowerCase();
-                if (lower.contains("x86") || lower.contains("x86_64") || lower.contains("mips")) continue;
-                boolean isArm64 = lower.contains("arm64") || lower.contains("arm64_v8a") || lower.contains("arm64-v8a");
-                boolean isArm32 = lower.contains("armeabi") || lower.contains("armeabi_v7a") || lower.contains("armeabi-v7a");
-                if (isArm64 && !is64Bit) continue;
-                if (isArm32 && is64Bit) continue;
-                if (isArm64 || isArm32) {
-                    abiSplit = f;
-                    break;
-                }
-            }
-        }
-
-        // Fallback: choose a "good" density split (highest first) if no exact.
-        if (densitySplit == null) {
-            String[] pref = new String[]{"xxxhdpi", "xxhdpi", "xhdpi", "hdpi", "mdpi", "ldpi"};
-            for (String d : pref) {
-                for (File f : nonBase) {
-                    String n = f.getName();
-                    if (n == null) continue;
-                    String lower = n.toLowerCase();
-                    if (lower.contains("config." + d)) {
-                        densitySplit = f;
-                        break;
-                    }
-                }
-                if (densitySplit != null) break;
-            }
-        }
-
-        // Fallback: english split.
-        if (langSplit == null) {
-            for (File f : nonBase) {
-                String n = f.getName();
-                if (n == null) continue;
-                String lower = n.toLowerCase();
-                if (lower.contains("config.en")) {
-                    langSplit = f;
-                    break;
-                }
-            }
-        }
+        String targetAbi = getTargetAbi(is64Bit);
+        String targetDensity = getTargetDensity();
+        java.util.Locale locale = java.util.Locale.getDefault();
+        String targetLocale = locale.toLanguageTag().replace('_', '-').toLowerCase(java.util.Locale.ROOT);
 
         ArrayList<File> result = new ArrayList<>();
-        if (abiSplit != null) result.add(abiSplit);
-        if (densitySplit != null && densitySplit != abiSplit) result.add(densitySplit);
-        if (langSplit != null && langSplit != abiSplit && langSplit != densitySplit) result.add(langSplit);
+        for (File split : apks) {
+            if (split == null || split.equals(baseApk)) {
+                continue;
+            }
+            String abi = findAbiToken(split.getName());
+            String density = findDensityToken(split.getName());
+
+
+            if (abi != null && (targetAbi == null || !targetAbi.equals(abi))) {
+                continue;
+            }
+            if (density != null && targetDensity != null && !targetDensity.equals(density)) {
+                continue;
+            }
+            if (!ApksLocaleSplitMatcher.matches(split.getName(), targetLocale)) {
+                continue;
+            }
+
+            // Preserve feature and other non-ABI splits. PackageParser validates
+            // the complete selected cluster and supplies their real split names.
+            result.add(split);
+        }
         return result;
     }
 
-    private static String stripApkExtension(String name) {
-        if (name == null) return "";
-        String lower = name.toLowerCase();
-        if (lower.endsWith(".apk") && name.length() > 4) {
-            return name.substring(0, name.length() - 4);
+    private static String getTargetAbi(boolean is64Bit) {
+        try {
+            return ApksAbiSplitMatcher.selectTargetAbi(android.os.Build.SUPPORTED_ABIS, is64Bit);
+        } catch (Throwable ignored) {
         }
-        return name;
+        return is64Bit ? "arm64_v8a" : "armeabi_v7a";
     }
 
-    private static String safeZipEntryFileName(String entryName) {
-        if (entryName == null) return null;
-        String n = entryName.replace('\\', '/');
-        int idx = n.lastIndexOf('/');
-        if (idx >= 0) {
-            n = n.substring(idx + 1);
-        }
-        if (n.contains("..") || n.contains("/") || n.contains("\\")) {
-            return null;
-        }
-        return n;
-    }
-
-    private static File uniqueApkFile(File dir, String fileName) {
-        File f = new File(dir, fileName);
-        if (!f.exists()) {
-            return f;
-        }
-        String base = stripApkExtension(fileName);
-        for (int i = 1; i <= 1000; i++) {
-            File candidate = new File(dir, base + "_" + i + ".apk");
-            if (!candidate.exists()) {
-                return candidate;
+    private static String findAbiToken(String name) {
+        String[] tokens = new String[]{
+                "arm64_v8a", "armeabi_v7a", "armeabi", "x86_64", "x86", "mips64", "mips"
+        };
+        String normalizedSuffix = getSplitTargetingSuffix(name).toLowerCase(java.util.Locale.ROOT)
+                .replace('-', '_').replace('.', '_');
+        String searchableSuffix = "_" + normalizedSuffix + "_";
+        for (String token : tokens) {
+            if (searchableSuffix.contains("_" + token + "_")) {
+                return token;
             }
         }
-        return new File(dir, UUID.randomUUID().toString() + ".apk");
+        return null;
     }
+
+    private static String getTargetDensity() {
+        try {
+            int densityDpi = android.content.res.Resources.getSystem().getDisplayMetrics().densityDpi;
+            if (densityDpi >= 560) return "xxxhdpi";
+            if (densityDpi >= 400) return "xxhdpi";
+            if (densityDpi >= 280) return "xhdpi";
+            if (densityDpi >= 227) return "hdpi";
+            if (densityDpi >= 187) return "tvdpi";
+            if (densityDpi >= 140) return "mdpi";
+            if (densityDpi > 0) return "ldpi";
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String findDensityToken(String name) {
+        String[] tokens = new String[]{"xxxhdpi", "xxhdpi", "xhdpi", "tvdpi", "hdpi", "mdpi", "ldpi"};
+        String[] suffixTokens = getSplitTargetingSuffix(name).toLowerCase(java.util.Locale.ROOT)
+                .replace('-', '_').split("_");
+        for (String token : tokens) {
+            for (String suffixToken : suffixTokens) {
+                if (token.equals(suffixToken)) {
+                    return token;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String getSplitTargetingSuffix(String fileName) {
+        if (TextUtils.isEmpty(fileName)) {
+            return "";
+        }
+        String normalized = fileName.replace('\\', '/');
+        int pathSeparator = normalized.lastIndexOf('/');
+        if (pathSeparator >= 0) {
+            normalized = normalized.substring(pathSeparator + 1);
+        }
+        normalized = normalized.toLowerCase(java.util.Locale.ROOT);
+        if (normalized.endsWith(".apk")) {
+            normalized = normalized.substring(0, normalized.length() - 4);
+        }
+
+        int marker = normalized.indexOf("config.");
+        if (marker < 0) {
+            marker = normalized.indexOf("config-");
+        }
+        if (marker >= 0) {
+            return normalized.substring(marker + 7);
+        }
+        int suffixStart = normalized.indexOf('-');
+        return suffixStart >= 0 ? normalized.substring(suffixStart + 1) : normalized;
+    }
+
 
     private PackageParser.Package parserApk(String file) {
         try {
@@ -1148,11 +1971,19 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         return flags;
     }
 
+    private static boolean isValidUserId(int userId) {
+        return userId == BUserHandle.USER_ALL
+                || (userId >= 0 && sUserManager.exists(userId));
+    }
+
     public int getAppId(String packageName) {
-        BPackageSettings bPackageSettings = mPackages.get(packageName);
-        if (bPackageSettings != null)
-            return bPackageSettings.appId;
-        return -1;
+        synchronized (mPackages) {
+            BPackageSettings bPackageSettings = mPackages.get(packageName);
+            if (bPackageSettings != null) {
+                return bPackageSettings.appId;
+            }
+            return -1;
+        }
     }
 
     Settings getSettings() {
@@ -1174,6 +2005,15 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         Slog.d(TAG, "onPackageUninstalled: " + packageName + ", userId: " + userId);
     }
 
+    private void deletePackageNotifications(String packageName, int userId) {
+        try {
+            BNotificationManagerService.get().deletePackageNotification(packageName, userId);
+        } catch (Throwable error) {
+            Slog.w(TAG, "Could not clear notifications for " + packageName + " user " + userId,
+                    error);
+        }
+    }
+
     void onPackageInstalled(String packageName, int userId) {
         for (PackageMonitor packageMonitor : mPackageMonitors) {
             packageMonitor.onPackageInstalled(packageName, userId);
@@ -1189,12 +2029,169 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         return new ArrayList<>(mPackages.values());
     }
 
+    private void recoverInterruptedPackageInstalls() {
+        synchronized (mInstallLock) {
+            synchronized (mSettings.mAppIdRegistryLock) {
+                if (mInstallRecoveryComplete) {
+                    return;
+                }
+                try {
+                    List<InstallBackupRecovery.RecoveryIssue> issues = InstallBackupRecovery.recover(
+                            BEnvironment.getCacheDir(), BEnvironment.getAppRootDir(),
+                            new InstallBackupRecovery.DirectoryValidator() {
+                                @Override
+                                public boolean isUsable(String packageName, File directory) {
+                                    return isUsablePackageDirectory(packageName, directory);
+                                }
+                            });
+                    InstallStagingCleanup.Result stagingCleanup =
+                            InstallStagingCleanup.cleanup(BEnvironment.getCacheDir());
+                    for (String remainingPath : stagingCleanup.remainingPaths) {
+                        issues.add(new InstallBackupRecovery.RecoveryIssue("",
+                                "Could not remove interrupted APK staging artifact at " + remainingPath));
+                    }
+                    for (InstallBackupRecovery.RecoveryIssue issue : issues) {
+                        Slog.e(TAG, "Incomplete install recovery for " + issue.packageName + ": " + issue.message);
+                    }
+                    mInstallRecoveryComplete = issues.isEmpty();
+                } catch (Throwable recoveryError) {
+                    Slog.e(TAG, "Could not scan interrupted install backups", recoveryError);
+                }
+            }
+        }
+    }
+
+    private void recoverPendingEnabledStateTransaction() {
+        PackageEnabledSettings.PendingInstallTransaction transaction =
+                mEnabledSettings.getPendingInstallTransaction();
+        if (transaction == null) {
+            return;
+        }
+        boolean packageInstalled;
+        synchronized (mPackages) {
+            BPackageSettings packageSettings = mPackages.get(
+                    transaction.snapshot.getPackageName());
+            packageInstalled = packageSettings != null
+                    && BEnvironment.getPackageConf(transaction.snapshot.getPackageName()).isFile()
+                    && packageSettings.getInstalled(transaction.targetUserId);
+        }
+        if (!mEnabledSettings.recoverPendingInstallTransaction(packageInstalled)) {
+            Slog.e(TAG, "Could not durably recover enabled-state transaction for "
+                    + transaction.snapshot.getPackageName() + "; it will be retried after the next scan");
+        }
+    }
+
+    private boolean recoverInterruptedPackageInstall(String packageName) {
+        List<InstallBackupRecovery.RecoveryIssue> issues = InstallBackupRecovery.recoverPackage(
+                BEnvironment.getCacheDir(), BEnvironment.getAppRootDir(), packageName,
+                new InstallBackupRecovery.DirectoryValidator() {
+                    @Override
+                    public boolean isUsable(String candidatePackageName, File directory) {
+                        return isUsablePackageDirectory(candidatePackageName, directory);
+                    }
+                });
+        for (InstallBackupRecovery.RecoveryIssue issue : issues) {
+            Slog.e(TAG, "Could not recover package before install for "
+                    + issue.packageName + ": " + issue.message);
+        }
+        return issues.isEmpty();
+    }
+
+    private boolean isUsablePackageDirectory(String packageName, File directory) {
+        Parcel parcel = Parcel.obtain();
+        try {
+            File packageConf = new File(directory, "package.conf");
+            if (!isRegularFileWithoutSymlinks(packageConf)) {
+                return false;
+            }
+            byte[] settingsBytes = BzFileUtils.toByteArray(packageConf);
+            if (settingsBytes == null || settingsBytes.length == 0) {
+                return false;
+            }
+            parcel.unmarshall(settingsBytes, 0, settingsBytes.length);
+            parcel.setDataPosition(0);
+            BPackageSettings packageSettings = new BPackageSettings(parcel);
+            if (packageSettings.pkg == null
+                    || !packageName.equals(packageSettings.pkg.packageName)
+                    || packageSettings.installOption == null
+                    || packageSettings.pkg.applicationInfo == null
+                    || !isUsableCodePath(packageSettings.pkg.baseCodePath, packageName, directory,
+                    packageSettings.installOption.isFlag(InstallOption.FLAG_STORAGE),
+                    packageSettings.installOption.isFlag(InstallOption.FLAG_SYSTEM))) {
+                return false;
+            }
+
+            String[] splitSourceDirs = packageSettings.pkg.applicationInfo.splitSourceDirs;
+            if (splitSourceDirs != null) {
+                for (String splitSourceDir : splitSourceDirs) {
+                    if (!isUsableCodePath(splitSourceDir, packageName, directory,
+                            packageSettings.installOption.isFlag(InstallOption.FLAG_STORAGE),
+                            packageSettings.installOption.isFlag(InstallOption.FLAG_SYSTEM))) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable invalidSettings) {
+            return false;
+        } finally {
+            parcel.recycle();
+        }
+    }
+
+    private boolean isUsableCodePath(String path, String packageName, File directory,
+                                     boolean requirePackageLocalPath, boolean systemPackage) {
+        if (TextUtils.isEmpty(path)) {
+            return false;
+        }
+        try {
+            File appDirectory = BEnvironment.getAppDir(packageName).getAbsoluteFile();
+            File codeFile = new File(path).getAbsoluteFile();
+            String appDirectoryPath = appDirectory.getPath();
+            String codePath = codeFile.getPath();
+            String appDirectoryPrefix = appDirectoryPath + File.separator;
+            if (codePath.equals(appDirectoryPath)) {
+                codeFile = directory;
+            } else if (codePath.startsWith(appDirectoryPrefix)) {
+                codeFile = new File(directory, codePath.substring(appDirectoryPrefix.length()));
+            } else if (requirePackageLocalPath) {
+                return false;
+            } else if (systemPackage) {
+                // System package source paths may resolve through platform symlinks.
+                return codeFile.isFile();
+            } else {
+                android.content.pm.PackageInfo archive = BlackBoxCore.getPackageManager()
+                        .getPackageArchiveInfo(codeFile.getAbsolutePath(), 0);
+                return archive != null && packageName.equals(archive.packageName);
+            }
+            return isRegularFileWithoutSymlinks(codeFile);
+        } catch (Throwable invalidPath) {
+            return false;
+        }
+    }
+
+    private boolean isRegularFileWithoutSymlinks(File file) {
+        try {
+            File absoluteFile = file.getAbsoluteFile();
+            return absoluteFile.isFile() && absoluteFile.getCanonicalFile().equals(absoluteFile);
+        } catch (Throwable invalidPath) {
+            return false;
+        }
+    }
+
     @Override
     public void systemReady() {
-        mSettings.scanPackage();
-        for (BPackageSettings value : mPackages.values()) {
-            mComponentResolver.removeAllComponents(value.pkg);
-            mComponentResolver.addAllComponents(value.pkg);
+        synchronized (mInstallLock) {
+            recoverUninstallTransactions();
+            recoverInterruptedPackageInstalls();
+            mSettings.scanPackage();
+            recoverPendingEnabledStateTransaction();
+            synchronized (mPackages) {
+                for (BPackageSettings value : mPackages.values()) {
+                    mComponentResolver.removeAllComponents(value.pkg);
+                    mComponentResolver.addAllComponents(value.pkg);
+                }
+            }
         }
     }
 }

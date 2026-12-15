@@ -5,9 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.view.Menu
-import android.view.MenuItem
 import android.view.inputmethod.InputMethodManager
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.ViewModelProvider
 import androidx.recyclerview.widget.LinearLayoutManager
 import cbfg.rvadapter.RVAdapter
@@ -88,7 +86,6 @@ class ListActivity : BaseActivity() {
                 filterApp("")
                 if (it.isNotEmpty()) {
                     viewBinding.stateView.showContent()
-                    viewModel.previewInstalledList()
                 } else {
                     viewBinding.stateView.showEmpty()
                 }
@@ -104,22 +101,6 @@ class ListActivity : BaseActivity() {
         mAdapter.setItems(newList)
     }
 
-    private val openDocumentedResult =
-            registerForActivityResult(ActivityResultContracts.GetContent()) {
-                it?.run {
-                    val raw = it.toString()
-                    val fixed =
-                            when {
-                                raw.startsWith("/content:/") -> "content://" + raw.removePrefix("/content:/")
-                                raw.startsWith("content:/") && !raw.startsWith("content://") -> "content://" + raw.removePrefix("content:/")
-                                raw.startsWith("/file:/") -> "file://" + raw.removePrefix("/file:/")
-                                raw.startsWith("file:/") && !raw.startsWith("file://") -> "file://" + raw.removePrefix("file:/")
-                                else -> raw
-                            }
-                    finishWithResult(fixed)
-                }
-            }
-
     private fun finishWithResult(source: String) {
         intent.putExtra("source", source)
         setResult(Activity.RESULT_OK, intent)
@@ -134,14 +115,6 @@ class ListActivity : BaseActivity() {
         } else {
             super.onBackPressed()
         }
-    }
-
-    override fun onOptionsItemSelected(item: MenuItem): Boolean {
-        if (item.itemId == R.id.list_choose) {
-            // Allow .apk and bundle-based installers (.apks) to be selectable. We validate at install time.
-            openDocumentedResult.launch("*/*")
-        }
-        return true
     }
 
     override fun onCreateOptionsMenu(menu: Menu?): Boolean {

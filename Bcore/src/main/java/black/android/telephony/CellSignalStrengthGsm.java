@@ -8,7 +8,7 @@ import top.niunaijun.blackreflection.annotation.BField;
 @BClassName("android.telephony.CellSignalStrengthGsm")
 public interface CellSignalStrengthGsm {
     @BConstructor
-    CellSignalStrengthGsm _new();
+    android.telephony.CellSignalStrengthGsm _new();
 
     @BField
     int mBitErrorRate();

@@ -26,10 +26,7 @@ public class CopyExecutor implements Executor {
                         if (split == null || split.length() == 0) {
                             continue;
                         }
-                        try {
-                            NativeUtils.copyNativeLib(new File(split), BEnvironment.getAppLibDir(ps.pkg.packageName));
-                        } catch (Throwable ignored) {
-                        }
+                        NativeUtils.copyNativeLib(new File(split), BEnvironment.getAppLibDir(ps.pkg.packageName));
                     }
                 }
             }
@@ -50,7 +47,9 @@ public class CopyExecutor implements Executor {
                 } else {
                     BzFileUtils.copyFile(origFile, newFile);
                 }
-                newFile.setReadOnly();
+                if (!newFile.setReadOnly()) {
+                    throw new IOException("Could not mark base APK read-only: " + newFile);
+                }
                 
                 ps.pkg.baseCodePath = newFile.getAbsolutePath();
             } catch (IOException e) {
@@ -71,16 +70,14 @@ public class CopyExecutor implements Executor {
                         }
                         File splitFile = new File(split);
                         if (!splitFile.exists()) {
-                            Slog.w(TAG, "split missing, skip: " + split);
-                            continue;
+                            throw new IOException("Split APK is missing: " + split);
                         }
                         File copied = new File(splitDir, splitFile.getName());
-                        try {
-                            BzFileUtils.copyFile(splitFile, copied);
-                            copied.setReadOnly();
-                            newSplitPaths.add(copied.getAbsolutePath());
-                        } catch (IOException ignored) {
+                        BzFileUtils.copyFile(splitFile, copied);
+                        if (!copied.setReadOnly()) {
+                            throw new IOException("Could not mark split APK read-only: " + copied);
                         }
+                        newSplitPaths.add(copied.getAbsolutePath());
                     }
 
                     if (!newSplitPaths.isEmpty()) {
@@ -88,7 +85,9 @@ public class CopyExecutor implements Executor {
                         ps.pkg.applicationInfo.splitPublicSourceDirs = ps.pkg.applicationInfo.splitSourceDirs;
                         Slog.i(TAG, "copied splits: pkg=" + ps.pkg.packageName + " count=" + newSplitPaths.size());
                     }
-                } catch (Throwable ignored) {
+                } catch (Exception e) {
+                    e.printStackTrace();
+                    return -1;
                 }
             }
         } else if (option.isFlag(InstallOption.FLAG_SYSTEM)) {

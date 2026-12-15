@@ -3,17 +3,34 @@ package top.niunaijun.blackbox.fake.service;
 import android.content.Context;
 import android.os.IBinder;
 import android.os.Bundle;
+import android.telephony.CellInfo;
+import android.telephony.CellIdentityCdma;
+import android.telephony.CellIdentityGsm;
+import android.telephony.NeighboringCellInfo;
 import android.text.TextUtils;
 import android.telephony.TelephonyManager;
+import android.telephony.cdma.CdmaCellLocation;
+import android.telephony.CellInfoCdma;
+import android.telephony.CellInfoGsm;
+import android.telephony.CellSignalStrengthCdma;
+import android.telephony.CellSignalStrengthGsm;
+import android.telephony.gsm.GsmCellLocation;
 import android.util.Log;
 
 import java.lang.reflect.Array;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 import black.android.os.BRServiceManager;
+import black.android.telephony.BRCellIdentityCdma;
+import black.android.telephony.BRCellIdentityGsm;
+import black.android.telephony.BRCellInfoCdma;
+import black.android.telephony.BRCellInfoGsm;
+import black.android.telephony.BRCellSignalStrengthCdma;
+import black.android.telephony.BRCellSignalStrengthGsm;
 import black.com.android.internal.telephony.BRITelephonyStub;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
@@ -195,11 +212,9 @@ public class ITelephonyManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             Log.d(TAG, "getCellLocation");
             if (BLocationManager.isFakeLocationEnable()) {
-                BCell cell = BLocationManager.get().getCell(BActivityThread.getUserId(), BActivityThread.getAppPackageName());
-                if (cell != null) {
-                    
-                    return null;
-                }
+                BCell cell = BLocationManager.get().getCell(
+                        BActivityThread.getUserId(), BActivityThread.getAppPackageName());
+                return toCellLocation(cell);
             }
             return method.invoke(who, args);
         }
@@ -210,9 +225,19 @@ public class ITelephonyManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             if (BLocationManager.isFakeLocationEnable()) {
-                List<BCell> cell = BLocationManager.get().getAllCell(BActivityThread.getUserId(), BActivityThread.getAppPackageName());
-                
-                return cell;
+                List<BCell> cells = BLocationManager.get().getAllCell(
+                        BActivityThread.getUserId(), BActivityThread.getAppPackageName());
+                if (cells == null || cells.isEmpty()) {
+                    return Collections.emptyList();
+                }
+                List<CellInfo> cellInfo = new ArrayList<>(cells.size());
+                for (BCell cell : cells) {
+                    CellInfo converted = toCellInfo(cell);
+                    if (converted != null) {
+                        cellInfo.add(converted);
+                    }
+                }
+                return cellInfo;
             }
             try {
                 return method.invoke(who, args);
@@ -249,11 +274,125 @@ public class ITelephonyManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             Log.d(TAG, "getNeighboringCellInfo");
             if (BLocationManager.isFakeLocationEnable()) {
-                List<BCell> cell = BLocationManager.get().getNeighboringCell(BActivityThread.getUserId(), BActivityThread.getAppPackageName());
-                
-                return null;
+                List<BCell> cells = BLocationManager.get().getNeighboringCell(
+                        BActivityThread.getUserId(), BActivityThread.getAppPackageName());
+                if (cells == null || cells.isEmpty()) {
+                    return Collections.emptyList();
+                }
+
+                List<NeighboringCellInfo> neighboringCells = new ArrayList<>(cells.size());
+                for (BCell cell : cells) {
+                    if (cell == null || cell.TYPE != BCell.PHONE_TYPE_GSM) {
+                        continue;
+                    }
+                    String location = String.format(Locale.ROOT, "%04x%04x",
+                            cell.LAC >= 0 && cell.LAC <= 0xffff ? cell.LAC : 0xffff,
+                            cell.CID >= 0 && cell.CID <= 0xffff ? cell.CID : 0xffff);
+                    neighboringCells.add(new NeighboringCellInfo(
+                            NeighboringCellInfo.UNKNOWN_RSSI,
+                            location,
+                            TelephonyManager.NETWORK_TYPE_GPRS));
+                }
+                return neighboringCells;
             }
             return method.invoke(who, args);
         }
+    }
+
+    private static android.telephony.CellLocation toCellLocation(BCell cell) {
+        if (cell == null) {
+            return null;
+        }
+        if (cell.TYPE == BCell.PHONE_TYPE_GSM) {
+            GsmCellLocation location = new GsmCellLocation();
+            int lac = cell.LAC >= 0 && cell.LAC <= 0xffff ? cell.LAC : -1;
+            int cid = cell.CID >= 0 && cell.CID <= 0xffff ? cell.CID : -1;
+            location.setLacAndCid(lac, cid);
+            return location;
+        }
+        if (cell.TYPE == BCell.PHONE_TYPE_CDMA) {
+            CdmaCellLocation location = new CdmaCellLocation();
+            location.setCellLocationData(
+                    inRange(cell.CID, 0, 0xffff) ? cell.CID : -1,
+                    -1,
+                    -1,
+                    inRange(cell.MCC, 0, 0x7fff) ? cell.MCC : -1,
+                    inRange(cell.MNC, 0, 0xffff) ? cell.MNC : -1);
+            return location;
+        }
+        return null;
+    }
+
+    private static CellInfo toCellInfo(BCell cell) {
+        if (cell == null) {
+            return null;
+        }
+        try {
+            if (cell.TYPE == BCell.PHONE_TYPE_GSM) {
+                CellIdentityGsm identity = BRCellIdentityGsm.getWithException()._new();
+                BRCellIdentityGsm.getWithException(identity)._set_mLac(
+                        inRange(cell.LAC, 0, 0xffff) ? cell.LAC : -1);
+                BRCellIdentityGsm.getWithException(identity)._set_mCid(
+                        inRange(cell.CID, 0, 0xffff) ? cell.CID : -1);
+                setOptionalGsmIdentityFields(identity, cell);
+
+                CellSignalStrengthGsm signalStrength =
+                        BRCellSignalStrengthGsm.getWithException()._new();
+                CellInfoGsm info = BRCellInfoGsm.getWithException()._new();
+                BRCellInfoGsm.getWithException(info)._set_mCellIdentityGsm(identity);
+                BRCellInfoGsm.getWithException(info)._set_mCellSignalStrengthGsm(signalStrength);
+                return info;
+            }
+            if (cell.TYPE == BCell.PHONE_TYPE_CDMA) {
+                CellIdentityCdma identity = BRCellIdentityCdma.getWithException()._new();
+                BRCellIdentityCdma.getWithException(identity)._set_mBasestationId(
+                        inRange(cell.CID, 0, 0xffff) ? cell.CID : -1);
+                BRCellIdentityCdma.getWithException(identity)._set_mNetworkId(
+                        inRange(cell.MNC, 0, 0xffff) ? cell.MNC : -1);
+                BRCellIdentityCdma.getWithException(identity)._set_mSystemId(
+                        inRange(cell.MCC, 0, 0x7fff) ? cell.MCC : -1);
+
+                CellSignalStrengthCdma signalStrength =
+                        BRCellSignalStrengthCdma.getWithException()._new();
+                CellInfoCdma info = BRCellInfoCdma.getWithException()._new();
+                BRCellInfoCdma.getWithException(info)._set_mCellIdentityCdma(identity);
+                BRCellInfoCdma.getWithException(info)._set_mCellSignalStrengthCdma(signalStrength);
+                return info;
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not convert fake cell information", error);
+        }
+        return null;
+    }
+
+    private static void setOptionalGsmIdentityFields(CellIdentityGsm identity, BCell cell) {
+        if (inRange(cell.MCC, 1, 999)) {
+            try {
+                BRCellIdentityGsm.getWithException(identity)._set_mMcc(cell.MCC);
+            } catch (Throwable ignored) {
+            }
+            try {
+                BRCellIdentityGsm.getWithException(identity)._set_mMccStr(
+                        String.format(Locale.ROOT, "%03d", cell.MCC));
+            } catch (Throwable ignored) {
+            }
+        }
+        if (inRange(cell.MNC, 0, 999)) {
+            try {
+                BRCellIdentityGsm.getWithException(identity)._set_mMnc(cell.MNC);
+            } catch (Throwable ignored) {
+            }
+            try {
+                String mnc = cell.MNC < 100
+                        ? String.format(Locale.ROOT, "%02d", cell.MNC)
+                        : Integer.toString(cell.MNC);
+                BRCellIdentityGsm.getWithException(identity)._set_mMncStr(mnc);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean inRange(int value, int minimum, int maximum) {
+        return value >= minimum && value <= maximum;
     }
 }

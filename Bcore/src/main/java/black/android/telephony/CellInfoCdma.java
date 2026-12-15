@@ -10,7 +10,7 @@ import top.niunaijun.blackreflection.annotation.BField;
 @BClassName("android.telephony.CellInfoCdma")
 public interface CellInfoCdma {
     @BConstructor
-    CellInfoCdma _new();
+    android.telephony.CellInfoCdma _new();
 
     @BField
     CellIdentityCdma mCellIdentityCdma();

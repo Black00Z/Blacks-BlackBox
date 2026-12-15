@@ -14,7 +14,6 @@ import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
 import top.niunaijun.blackbox.utils.Slog;
-import top.niunaijun.blackbox.utils.UIDSpoofingHelper;
 
 
 public class IJobServiceProxy extends BinderInvocationStub {
@@ -55,8 +54,8 @@ public class IJobServiceProxy extends BinderInvocationStub {
 
                 final int jobInfoIndex = findJobInfoArgIndex(args);
                 if (jobInfoIndex < 0) {
-                    Slog.w(TAG, "Schedule: No JobInfo found in args, invoking original");
-                    return method.invoke(who, args);
+                    Slog.w(TAG, "Schedule: No JobInfo found in args");
+                    return 0;
                 }
 
                 JobInfo jobInfo = (JobInfo) args[jobInfoIndex];
@@ -65,9 +64,12 @@ public class IJobServiceProxy extends BinderInvocationStub {
                     return 0;
                 }
 
+                if (jobInfo.getService() == null) {
+                    Slog.w(TAG, "Schedule: JobInfo has no service");
+                    return 0;
+                }
                 Slog.d(TAG, "Schedule: Processing JobInfo for package: " + jobInfo.getService().getPackageName() + " (idx=" + jobInfoIndex + ")");
-                
-                
+
                 try {
                     JobInfo proxyJobInfo = BlackBoxCore.getBJobManager().schedule(jobInfo);
                     if (proxyJobInfo != null) {
@@ -76,41 +78,13 @@ public class IJobServiceProxy extends BinderInvocationStub {
                         return method.invoke(who, args);
                     }
                 } catch (Exception e) {
-                    Slog.w(TAG, "Schedule: BlackBox job manager failed, trying system fallback", e);
+                    Slog.w(TAG, "Schedule: BlackBox job manager failed", e);
                 }
-
-                return method.invoke(who, args);
-                
+                return 0;
             } catch (Exception e) {
                 Slog.e(TAG, "Schedule: Error processing job", e);
-                
-                
-                if (isUIDValidationError(e)) {
-                    Slog.w(TAG, "UID validation failed for job scheduling, returning RESULT_FAILURE: " + e.getCause().getMessage());
-                    return 0; 
-                }
-                try {
-                    return method.invoke(who, args);
-                } catch (Exception fallbackException) {
-                    Slog.e(TAG, "Schedule: Fallback also failed", fallbackException);
-                    return 0; 
-                }
+                return 0;
             }
-        }
-        
-        
-        private boolean isUIDValidationError(Exception e) {
-            if (e.getCause() instanceof IllegalArgumentException) {
-                String message = e.getCause().getMessage();
-                return message != null && message.contains("cannot schedule job");
-            }
-            
-            if (e.getCause() instanceof android.os.RemoteException) {
-                String message = e.getCause().getMessage();
-                return message != null && message.contains("cannot schedule job");
-            }
-            
-            return false;
         }
     }
 
@@ -122,15 +96,17 @@ public class IJobServiceProxy extends BinderInvocationStub {
                 Integer jobId = (Integer) args[0];
                 if (jobId == null) {
                     Slog.w(TAG, "Cancel: JobId is null");
-                    return method.invoke(who, args);
+                    return null;
                 }
-                
-                args[0] = BlackBoxCore.getBJobManager()
+                int trackedJobId = BlackBoxCore.getBJobManager()
                         .cancel(BActivityThread.getAppConfig().processName, jobId);
-                return method.invoke(who, args);
+                if (trackedJobId < 0) {
+                    return null;
+                }
+                return null;
             } catch (Exception e) {
                 Slog.e(TAG, "Cancel: Error canceling job", e);
-                return method.invoke(who, args);
+                return null;
             }
         }
     }
@@ -141,10 +117,10 @@ public class IJobServiceProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             try {
                 BlackBoxCore.getBJobManager().cancelAll(BActivityThread.getAppConfig().processName);
-                return method.invoke(who, args);
+                return null;
             } catch (Exception e) {
                 Slog.e(TAG, "CancelAll: Error canceling all jobs", e);
-                return method.invoke(who, args);
+                return null;
             }
         }
     }
@@ -161,8 +137,8 @@ public class IJobServiceProxy extends BinderInvocationStub {
 
                 final int jobInfoIndex = findJobInfoArgIndex(args);
                 if (jobInfoIndex < 0) {
-                    Slog.w(TAG, "Enqueue: No JobInfo found in args, invoking original");
-                    return method.invoke(who, args);
+                    Slog.w(TAG, "Enqueue: No JobInfo found in args");
+                    return 0;
                 }
 
                 JobInfo jobInfo = (JobInfo) args[jobInfoIndex];
@@ -171,9 +147,12 @@ public class IJobServiceProxy extends BinderInvocationStub {
                     return 0;
                 }
 
+                if (jobInfo.getService() == null) {
+                    Slog.w(TAG, "Enqueue: JobInfo has no service");
+                    return 0;
+                }
                 Slog.d(TAG, "Enqueue: Processing JobInfo for package: " + jobInfo.getService().getPackageName() + " (idx=" + jobInfoIndex + ")");
-                
-                
+
                 try {
                     JobInfo proxyJobInfo = BlackBoxCore.getBJobManager().schedule(jobInfo);
                     if (proxyJobInfo != null) {
@@ -182,41 +161,14 @@ public class IJobServiceProxy extends BinderInvocationStub {
                         return method.invoke(who, args);
                     }
                 } catch (Exception e) {
-                    Slog.w(TAG, "Enqueue: BlackBox job manager failed, trying system fallback", e);
+                    Slog.w(TAG, "Enqueue: BlackBox job manager failed", e);
                 }
 
-                return method.invoke(who, args);
-                
+                return 0;
             } catch (Exception e) {
                 Slog.e(TAG, "Enqueue: Error processing job", e);
-                
-                
-                if (isUIDValidationError(e)) {
-                    Slog.w(TAG, "UID validation failed for job enqueuing, returning RESULT_FAILURE: " + e.getCause().getMessage());
-                    return 0; 
-                }
-                try {
-                    return method.invoke(who, args);
-                } catch (Exception fallbackException) {
-                    Slog.e(TAG, "Enqueue: Fallback also failed", fallbackException);
-                    return 0; 
-                }
+                return 0;
             }
-        }
-        
-        
-        private boolean isUIDValidationError(Exception e) {
-            if (e.getCause() instanceof IllegalArgumentException) {
-                String message = e.getCause().getMessage();
-                return message != null && message.contains("cannot schedule job");
-            }
-            
-            if (e.getCause() instanceof android.os.RemoteException) {
-                String message = e.getCause().getMessage();
-                return message != null && message.contains("cannot schedule job");
-            }
-            
-            return false;
         }
     }
 

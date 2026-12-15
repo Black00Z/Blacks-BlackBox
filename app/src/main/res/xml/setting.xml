@@ -19,12 +19,19 @@
 
         <SwitchPreferenceCompat
                 app:key="daemon_enable"
-                app:title="@string/daemon_enable" />
+                app:title="@string/daemon_enable"
+                app:summary="@string/daemon_enable_summary" />
 
         <SwitchPreferenceCompat
                 app:key="use_vpn_network"
                 app:title="@string/use_vpn_network"
                 app:summary="@string/use_vpn_network_summary" />
+
+        <SwitchPreferenceCompat
+                app:key="ad_block_dns"
+                app:title="@string/ad_block_dns_title"
+                app:summary="@string/ad_block_dns_summary"
+                app:defaultValue="false" />
 
         <SwitchPreferenceCompat
                 app:key="disable_flag_secure"

@@ -14,33 +14,60 @@ I made this fork to make the apps I actually care about usable in a virtualized 
 - Not everything works yet (and it might never fully do). This fork is deliberately focused on apps I use.
 
 - I *might* take requests if an app is genuinely needed.
-- No game support for now (it’s a whole different level of work).
+- No game support for now (it’s a whole different level of work) besides Hill Climb Racing and Geometry Dash Lite. (Used for testing the BlackBox).
 
 
 ## Changes vs BlackBox & NewBlackbox
 
 - Work profiles now work 100% in my validation path
 
-- Work-profile-aware smoke tooling available (see smoke_install_launch.sh) that targets the correct Android user/profile and produces logs + screenshots.
-- This was necessary because the old workflow was painful: install host → install target inside → debug one issue → repeat... (Super Annoying)
-
 - Android 14+/16 compatibility hardening via additional/updated system-service hooks (e.g. Credential Manager, IME/InputMethodManager, telephony registry)
 
 - Privacy-first behavior tightened in PackageManager surfaces, with an explicit opt-in compatibility fallback toggle (`host_signing_fallback`)
 
 ## Changelog
-### 10.05.26 - 4.71 Update: .apks support and gallery reworked and updated slightly
 
-#### Gallery . ݁₊ ⊹ . ݁˖ . ݁
-Gallery preview now exposes a ```Share to app``` sheet inside Black's B-Box. Images and videos are shared as URIs, and the selected app is started with temporary read permission when it supports the content type.
+<details>
+<summary>15.12.26 - 4.9 - Stable Beta: Browser, WebView, Backup, Restore and more!</summary>
+
+### Adblock via VPN Toggle
+The BBox now blocks ads with a DNS filter through Android’s local VPN. It checks for a new filter list when you turn it on or open BlackBox, then about every 4 hours while BlackBox stays active.
+
+### Backup, Restore, Cloning and Android IDs
+Apps can be exported as `.00z` packages, with or without their data, and restored later! I also made app discovery and APK/APKS installation more reliable. Virtual Android IDs stay the same between launches.
+
+### WebView and Browser
+Every virtual process gets its own WebView data directory. I tested an embedded login and cache flow on Android 12, plus cloned Brave 1.88.136 and Firefox 155.0.1.
+
+### A few more things
+The Freeze button can be moved by holding it, and its position is saved. I also improved Gallery and MediaStore handling.
+
+</details>
+
+---
+
+---
+
+<details>
+<summary> 10.05.26 - 4.7 Update: .apks support and gallery reworked and updated slightly </summary>
+
+### Gallery . ݁₊ ⊹ . ݁˖ . ݁
+
+Gallery preview now exposes a ```Share to app``` sheet inside Black's B-Box. Images and videos are shared as URIs, and the selected app is started with temporary read permission when it supports the content type. (Beta, at best)
 
 #### APKS / Split APK install
 Added support for installing `.apks` bundles inside Black's B-Box.
 
 If you have a split APK bundle, rename it to `.apks` and install it from inside Black's B-Box through the normal import flow.
-### 30.03.26 - 4.6 Update: Freezing, Device Spoofing, and Media Sharing
+</details>
 
-#### Gallery . ݁₊ ⊹ . ݁˖ . ݁
+---
+
+<details>
+<summary> 30.03.26 - 4.6 Update: Freezing, Device Spoofing, and Media Sharing  </summary>
+
+### Gallery . ݁₊ ⊹ . ݁˖ . ݁
+
 Added a ```Send to BlackBox Gallery``` share target that lets users send photos and videos from the phone’s gallery into the virtualized B-Box.
 
 Also includes a barebones gallery app inside Black's B-Box. It even plays videos!
@@ -64,10 +91,17 @@ Lastly you can choose per app whether it should be excluded from auto-freeze, so
 
 Added device spoofing, so apps inside BlackBox can see a custom device model, manufacturer, and Android ID.
 >Main view -> More options menu -> ```Device Spoofing```
+</details>
+
 ---
-#### 
-### 27.03.26
+
+<details>
+<summary> 27.03.26 - Browser works now </summary>
+
 Brave Browser now runs inside Black’s B-Box on Android 16 (launches successfully and reaches the home/new-tab screen).
+</details>
+
+---
 
 ## Current status
 
@@ -90,14 +124,14 @@ Brave Browser now runs inside Black’s B-Box on Android 16 (launches successful
 ```bash
 ./gradlew :app:assembleDebug
 
-bash tools/smoke_install_launch.sh \
-  --serial YOUR_DEVICE_SERIAL \
-  --android-user-id 0 \
-  --user-id 0 \
-  --package-name com.instagram.android \
-  --minutes 1 \
-  /path/to/APK.apk
+adb devices
+adb -s YOUR_DEVICE_SERIAL install --user 0 -r app/build/outputs/apk/debug/BlackBox_*_universal-debug.apk
 ```
+
+Replace `0` with the Android user ID of the work profile when installing there.
+
+The build includes `arm64-v8a` and `armeabi-v7a`; x86/x86_64 are not currently supported.
+
 
 ## Credits
 

@@ -264,7 +264,10 @@ public class ComponentResolver {
                     continue;
                 }
 
-
+                if (!PackageManagerCompat.isComponentEnabledForQuery(
+                        info, p.getComponentName(), flags, userId)) {
+                    continue;
+                }
 
                 providerList.add(info);
             }
@@ -279,7 +282,10 @@ public class ComponentResolver {
                 return null;
             }
             BPackageSettings ps = p.owner.mExtras;
-            return PackageManagerCompat.generateProviderInfo(p, flags, ps.readUserState(userId), userId);
+            ProviderInfo info = PackageManagerCompat.generateProviderInfo(
+                    p, flags, ps.readUserState(userId), userId);
+            return PackageManagerCompat.isComponentEnabledForQuery(
+                    info, p.getComponentName(), flags, userId) ? info : null;
         }
     }
 
@@ -390,6 +396,10 @@ public class ComponentResolver {
                 return null;
             }
             ServiceInfo si = PackageManagerCompat.generateServiceInfo(service, mFlags, ps.readUserState(userId), userId);
+            if (!PackageManagerCompat.isComponentEnabledForQuery(
+                    si, service.getComponentName(), mFlags, userId)) {
+                return null;
+            }
 
             final ResolveInfo res = new ResolveInfo();
             res.serviceInfo = si;
@@ -495,6 +505,10 @@ public class ComponentResolver {
             ActivityInfo ai =
                     PackageManagerCompat.generateActivityInfo(activity, mFlags, ps.readUserState(userId), userId);
             if (ai == null) {
+                return null;
+            }
+            if (!PackageManagerCompat.isComponentEnabledForQuery(
+                    ai, activity.getComponentName(), mFlags, userId)) {
                 return null;
             }
 
@@ -616,6 +630,10 @@ public class ComponentResolver {
             }
 
             ProviderInfo pi = PackageManagerCompat.generateProviderInfo(provider, mFlags, ps.readUserState(userId), userId);
+            if (!PackageManagerCompat.isComponentEnabledForQuery(
+                    pi, provider.getComponentName(), mFlags, userId)) {
+                return null;
+            }
             final ResolveInfo res = new ResolveInfo();
             res.providerInfo = pi;
             if ((mFlags & PackageManager.GET_RESOLVED_FILTER) != 0) {

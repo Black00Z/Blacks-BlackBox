@@ -10,7 +10,7 @@ import top.niunaijun.blackreflection.annotation.BField;
 @BClassName("android.telephony.CellInfoGsm")
 public interface CellInfoGsm {
     @BConstructor
-    CellInfoGsm _new();
+    android.telephony.CellInfoGsm _new();
 
     @BField
     CellIdentityGsm mCellIdentityGsm();

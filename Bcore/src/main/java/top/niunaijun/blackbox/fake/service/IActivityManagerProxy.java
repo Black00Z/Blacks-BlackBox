@@ -16,6 +16,7 @@ import android.text.TextUtils;
 import android.util.Log;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Objects;
@@ -475,8 +476,31 @@ public class IActivityManagerProxy extends ClassInvocationStub {
                 }
 
                 
-                if (proxyIntent != null && proxyIntent.getComponent() != null && 
-                    proxyIntent.getComponent().getPackageName().equals(BlackBoxCore.getHostPkg())){
+                if (proxyIntent != null && proxyIntent.getComponent() != null &&
+                    proxyIntent.getComponent().getPackageName().equals(BlackBoxCore.getHostPkg())) {
+                    // Our virtual services are represented by ordinary host
+                    // proxy services. Android rejects isolated-service instance
+                    // names for those stubs, but real provider services (such as
+                    // Android WebView's renderer) need the name so the system
+                    // can create a separate isolated process for each client.
+                    if (args.length > 6
+                            && ("bindIsolatedService".equals(method.getName())
+                            || "bindServiceInstance".equals(method.getName()))
+                            && args[6] instanceof String) {
+                        args[6] = null;
+                    }
+                    int userIdIndex = callingPackageIndex + 1;
+                    if (userIdIndex < args.length && args[userIdIndex] instanceof Integer) {
+                        int hostUserId = BlackBoxCore.getHostUserId();
+                        int requestedUserId = (Integer) args[userIdIndex];
+                        if (hostUserId != 0 && (requestedUserId == 0 || requestedUserId == -1)) {
+                            Slog.d(TAG, "Remapping proxy service bind user " + requestedUserId
+                                    + " to host profile user " + hostUserId);
+                            args[userIdIndex] = hostUserId;
+                        }
+                    } else {
+                        Slog.w(TAG, "Could not identify host user argument for " + method.getName());
+                    }
                     int flagsIndex = getFlagsIndex(args);
                     if (flagsIndex >= 0) {
                         int flags = MethodParameterUtils.toInt(args[flagsIndex]);
@@ -492,6 +516,11 @@ public class IActivityManagerProxy extends ClassInvocationStub {
                 }
             }
             return method.invoke(who, args);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            Throwable failure = cause != null ? cause : e;
+            Slog.e(TAG, "BindServiceCommon: Host ActivityManager bind failed", failure);
+            throw failure;
         } catch (Exception e) {
             Slog.e(TAG, "BindServiceCommon: Unexpected error", e);
             return method.invoke(who, args);
@@ -527,13 +556,6 @@ public class IActivityManagerProxy extends ClassInvocationStub {
     public static class bindServiceInstance extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            if (args != null && args.length > 6) {
-                // Android 14+/16 rejects instance names for normal non-isolated
-                // proxy services. Our proxy layer already multiplexes by extras,
-                // so keep the sandbox bind path and strip the framework-level
-                // instance token before the real bind.
-                args[6] = null;
-            }
             return BindServiceCommon(who,method,args,7);
         }
 
@@ -548,8 +570,6 @@ public class IActivityManagerProxy extends ClassInvocationStub {
     public static class BindIsolatedService extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            
-            args[6] = null;
             return BindServiceCommon(who,method,args,7);
         }
 

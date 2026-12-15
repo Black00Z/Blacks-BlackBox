@@ -267,15 +267,20 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             ComponentName componentName = (ComponentName) args[0];
+            if (componentName == null) {
+                throw new IllegalArgumentException("Component name is required");
+            }
             String packageName = componentName != null ? componentName.getPackageName() : null;
             if (packageName != null && BlackBoxCore.get().isInstalled(packageName, BlackBoxCore.getUserId())) {
-                return 0;
+                BlackBoxCore.getBPackageManager().setComponentEnabledSetting(
+                        componentName, (Integer) args[1], (Integer) args[2], BlackBoxCore.getUserId());
+                return null;
             }
             if (packageName != null && AppSystemEnv.isOpenPackage(packageName)) {
                 MethodParameterUtils.replaceUserIdIfNeeded(args, 3);
                 return method.invoke(who, args);
             }
-            return 0;
+            throw new PackageManager.NameNotFoundException(packageName);
         }
     }
 
@@ -285,13 +290,15 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             String packageName = (String) args[0];
             if (packageName != null && BlackBoxCore.get().isInstalled(packageName, BlackBoxCore.getUserId())) {
+                BlackBoxCore.getBPackageManager().setApplicationEnabledSetting(
+                        packageName, (Integer) args[1], (Integer) args[2], BlackBoxCore.getUserId());
                 return null;
             }
             if (packageName != null && AppSystemEnv.isOpenPackage(packageName)) {
                 MethodParameterUtils.replaceUserIdIfNeeded(args, 3);
                 return method.invoke(who, args);
             }
-            return null;
+            throw new PackageManager.NameNotFoundException(packageName);
         }
     }
 
@@ -301,13 +308,14 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             String packageName = (String) args[0];
             if (packageName != null && BlackBoxCore.get().isInstalled(packageName, BlackBoxCore.getUserId())) {
-                return PackageManager.COMPONENT_ENABLED_STATE_DEFAULT;
+                return BlackBoxCore.getBPackageManager()
+                        .getApplicationEnabledSetting(packageName, BlackBoxCore.getUserId());
             }
             if (packageName != null && AppSystemEnv.isOpenPackage(packageName)) {
                 MethodParameterUtils.replaceUserIdIfNeeded(args, args.length - 1);
                 return method.invoke(who, args);
             }
-            return PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+            throw new PackageManager.NameNotFoundException(packageName);
         }
     }
 
@@ -318,13 +326,15 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             ComponentName componentName = (ComponentName) args[0];
             String packageName = componentName != null ? componentName.getPackageName() : null;
             if (packageName != null && BlackBoxCore.get().isInstalled(packageName, BlackBoxCore.getUserId())) {
-                return PackageManager.COMPONENT_ENABLED_STATE_DEFAULT;
+                return BlackBoxCore.getBPackageManager()
+                        .getComponentEnabledSetting(componentName, BlackBoxCore.getUserId());
             }
             if (packageName != null && AppSystemEnv.isOpenPackage(packageName)) {
                 MethodParameterUtils.replaceUserIdIfNeeded(args, args.length - 1);
                 return method.invoke(who, args);
             }
-            return PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+            throw new PackageManager.NameNotFoundException(
+                    componentName != null ? componentName.flattenToString() : null);
         }
     }
 
@@ -454,8 +464,26 @@ public class IPackageManagerProxy extends BinderInvocationStub {
     public static class GetPackageUid extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            MethodParameterUtils.replaceFirstAppPkg(args);
-            return method.invoke(who, args);
+            String packageName = args != null && args.length > 0 ? (String) args[0] : null;
+            if (packageName == null) {
+                return method.invoke(who, args);
+            }
+
+            int userId = BActivityThread.getUserId();
+            if (BlackBoxCore.get().isInstalled(packageName, userId)) {
+                ApplicationInfo applicationInfo = BlackBoxCore.getBPackageManager()
+                        .getApplicationInfo(packageName, 0, userId);
+                if (applicationInfo != null) {
+                    return applicationInfo.uid;
+                }
+                throw new PackageManager.NameNotFoundException(packageName);
+            }
+
+            if (BlackBoxCore.getHostPkg().equals(packageName) || AppSystemEnv.isOpenPackage(packageName)) {
+                MethodParameterUtils.replaceUserIdIfNeeded(args, args.length - 1);
+                return method.invoke(who, args);
+            }
+            throw new PackageManager.NameNotFoundException(packageName);
         }
     }
 
@@ -725,32 +753,6 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             return ParceledListSliceCompat.create(new ArrayList<>());
         }
     }
-
-    @ProxyMethod("getComponentEnabledSetting")
-    public static class getComponentEnabledSetting extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            ComponentName componentName = (ComponentName) args[0];
-            String packageName = componentName.getPackageName();
-            ApplicationInfo applicationInfo = BlackBoxCore.getBPackageManager().getApplicationInfo(packageName,0, BActivityThread.getUserId());
-
-
-
-
-
-            if(applicationInfo != null){
-                return PackageManager.COMPONENT_ENABLED_STATE_DEFAULT;
-            }
-            if (AppSystemEnv.isOpenPackage(componentName)) {
-                return method.invoke(who, args);
-            }
-            throw new IllegalArgumentException();
-        }
-    }
-
-
-
-
 
     @ProxyMethod("checkPermission")
     public static class SimpleAudioPermissionHook extends MethodHook {

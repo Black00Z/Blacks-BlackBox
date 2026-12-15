@@ -4,38 +4,17 @@
 
 #include "IO.h"
 #include "Log.h"
+#include <cstring>
 
 jmethodID getAbsolutePathMethodId;
 
 list<IO::RelocateInfo> relocate_rule;
 
-char *replace(const char *str, const char *src, const char *dst) {
-    const char *pos = str;
-    int count = 0;
-    while ((pos = strstr(pos, src))) {
-        count++;
-        pos += strlen(src);
-    }
-
-    size_t result_len = strlen(str) + (strlen(dst) - strlen(src)) * count + 1;
-    char *result = (char *) malloc(result_len);
-    memset(result, 0, strlen(result));
-
-    const char *left = str;
-    const char *right = nullptr;
-
-    while ((right = strstr(left, src))) {
-        strncat(result, left, right - left);
-        strcat(result, dst);
-        right += strlen(src);
-        left = right;
-    }
-    strcat(result, left);
-    return result;
-}
-
 const char *IO::redirectPath(const char *__path) {
-    
+    if (__path == nullptr) {
+        return nullptr;
+    }
+
     if (strstr(__path, "resource-cache")) {
         ALOGD("Blocking resource-cache path: %s", __path);
         return "/dev/null";
@@ -71,14 +50,18 @@ const char *IO::redirectPath(const char *__path) {
         return "/dev/null";
     }
 
-    list<IO::RelocateInfo>::iterator iterator;
-    for (iterator = relocate_rule.begin(); iterator != relocate_rule.end(); ++iterator) {
-        IO::RelocateInfo info = *iterator;
-        if (strstr(__path, info.targetPath) && !strstr(__path, "/blackbox/")) {
-            char *ret = replace(__path, info.targetPath, info.relocatePath);
-            
-            return ret;
+    static thread_local std::string redirectedPath;
+    for (const IO::RelocateInfo &info : relocate_rule) {
+        const size_t targetLength = info.targetPath.length();
+        if (targetLength == 0 || strncmp(__path, info.targetPath.c_str(), targetLength) != 0
+                || (__path[targetLength] != '\0' && __path[targetLength] != '/')
+                || strstr(__path, "/blackbox/") != nullptr) {
+            continue;
         }
+
+        redirectedPath = info.relocatePath;
+        redirectedPath.append(__path + targetLength);
+        return redirectedPath.c_str();
     }
     return __path;
 }
@@ -102,6 +85,9 @@ jobject IO::redirectPath(JNIEnv *env, jobject path) {
 }
 
 void IO::addRule(const char *targetPath, const char *relocatePath) {
+    if (targetPath == nullptr || relocatePath == nullptr || targetPath[0] == '\0') {
+        return;
+    }
     IO::RelocateInfo info{};
     info.targetPath = targetPath;
     info.relocatePath = relocatePath;

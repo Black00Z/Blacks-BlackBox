@@ -123,12 +123,30 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
         ActivityInfo info = BRActivity.get(activity).mActivityInfo();
         ContextCompat.fix(activity);
         forceActivityContextPackage(activity);
+        logActivityDataPath(activity);
         ensureActivityResourceContext(activity);
         ActivityCompat.fix(activity);
         if (info.theme != 0) {
             activity.getTheme().applyStyle(info.theme, true);
         }
         ActivityManagerCompat.setActivityOrientation(activity, info.screenOrientation);
+    }
+
+    private void logActivityDataPath(Activity activity) {
+        try {
+            ApplicationInfo appInfo = activity.getApplicationInfo();
+            String expectedFilesDir = appInfo == null || TextUtils.isEmpty(appInfo.dataDir)
+                    ? "<missing>"
+                    : new java.io.File(appInfo.dataDir, "files").getAbsolutePath();
+            String actualFilesDir = activity.getFilesDir() == null
+                    ? "<null>"
+                    : activity.getFilesDir().getAbsolutePath();
+            Log.i(TAG, "Activity data path package=" + activity.getPackageName()
+                    + " actualFilesDir=" + actualFilesDir
+                    + " expectedFilesDir=" + expectedFilesDir);
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not inspect activity data path for " + activity.getClass().getName(), error);
+        }
     }
 
     private void forceActivityContextPackage(Activity activity) {

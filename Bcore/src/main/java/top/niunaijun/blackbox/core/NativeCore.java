@@ -38,6 +38,8 @@ public class NativeCore {
     
     public static native boolean disableResourceLoading();
 
+    public static native void enableChromiumLinkerReservationCompatibility(String nativeLibraryDirectory);
+
     public static native void setDeviceSpoof(
             String manufacturer,
             String brand,

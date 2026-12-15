@@ -28,7 +28,7 @@ captures/
 logs/
 .debug_artifacts/
 
-# Local workspace / scratch content that should not go online
+# Local workspace / scratch content
 .tmp_*/
 .venv-pdf/
 .github/
@@ -42,7 +42,7 @@ inspiration/
 *.md
 !README.md
 
-# Local test artifacts / personal files
+# Local test artifacts /
 BlacksBlackBox.png
 
 # Historical one-off excludes

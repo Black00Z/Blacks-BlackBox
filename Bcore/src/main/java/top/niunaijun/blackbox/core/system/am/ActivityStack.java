@@ -5,6 +5,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.Resources;
 import android.content.res.TypedArray;
@@ -19,6 +20,7 @@ import android.os.RemoteException;
 import android.util.Log;
 
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -61,7 +63,9 @@ public class ActivityStack {
                 case LAUNCH_TIME_OUT:
                     ActivityRecord record = (ActivityRecord) msg.obj;
                     if (record != null) {
-                        mLaunchingActivities.remove(record);
+                        synchronized (mLaunchingActivities) {
+                            mLaunchingActivities.remove(record);
+                        }
                     }
                     break;
                 default:
@@ -88,10 +92,14 @@ public class ActivityStack {
         if (intents.length != resolvedTypes.length) {
             throw new IllegalArgumentException("intents are length different than resolvedTypes");
         }
+        int result = 0;
         for (int i = 0; i < intents.length; i++) {
-            startActivityLocked(userId, intents[i], resolvedTypes[i], resultTo, null, -1, 0, options);
+            result = startActivityLocked(userId, intents[i], resolvedTypes[i], resultTo, null, -1, 0, options);
+            if (result < 0) {
+                return result;
+            }
         }
-        return 0;
+        return result;
     }
 
     public int startActivityLocked(int userId, Intent intent, String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flags, Bundle options) {
@@ -100,8 +108,24 @@ public class ActivityStack {
         }
 
         ResolveInfo resolveInfo = BPackageManagerService.get().resolveActivity(intent, GET_ACTIVITIES, resolvedType, userId);
+        if (resolveInfo == null) {
+            ResolveInfo disabledUntilUsed = BPackageManagerService.get().resolveActivity(
+                    intent, GET_ACTIVITIES | PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS,
+                    resolvedType, userId);
+            if (disabledUntilUsed != null && disabledUntilUsed.activityInfo != null) {
+                String packageName = disabledUntilUsed.activityInfo.packageName;
+                if (BPackageManagerService.get().getApplicationEnabledSetting(packageName, userId)
+                        == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED) {
+                    BPackageManagerService.get().setApplicationEnabledSetting(
+                            packageName, PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                            PackageManager.DONT_KILL_APP, userId);
+                    resolveInfo = BPackageManagerService.get().resolveActivity(
+                            intent, GET_ACTIVITIES, resolvedType, userId);
+                }
+            }
+        }
         if (resolveInfo == null || resolveInfo.activityInfo == null) {
-            return 0;
+            return -1;
         }
         Log.d(TAG, "startActivityLocked : " + resolveInfo.activityInfo);
         ActivityInfo activityInfo = resolveInfo.activityInfo;
@@ -232,13 +256,15 @@ public class ActivityStack {
             for (ActivityRecord activity : taskRecord.activities) {
                 activity.finished = true;
             }
-            finishAllActivity(userId);
         }
-        
 
-        if (newIntentRecord != null) {
-            
-            deliverNewIntentLocked(newIntentRecord, intent);
+        boolean deliveredNewIntent = newIntentRecord != null && deliverNewIntentLocked(newIntentRecord, intent);
+        if (newIntentRecord != null && !deliveredNewIntent) {
+            newIntentRecord.finished = true;
+        }
+        finishAllActivity(userId);
+
+        if (deliveredNewIntent) {
             return 0;
         } else if (ignore) {
             return 0;
@@ -259,11 +285,17 @@ public class ActivityStack {
                 resolvedType, resultTo, resultWho, requestCode, flags, options, userId, topActivityRecord, activityInfo, launchModeFlags);
     }
 
-    private void deliverNewIntentLocked(ActivityRecord activityRecord, Intent intent) {
+    private boolean deliverNewIntentLocked(ActivityRecord activityRecord, Intent intent) {
+        if (activityRecord == null || activityRecord.processRecord == null
+                || activityRecord.processRecord.bActivityThread == null) {
+            return false;
+        }
         try {
             activityRecord.processRecord.bActivityThread.handleNewIntent(activityRecord.token, intent);
+            return true;
         } catch (RemoteException e) {
-            e.printStackTrace();
+            Log.w(TAG, "Failed to deliver new intent to " + activityRecord.component, e);
+            return false;
         }
     }
 
@@ -295,6 +327,10 @@ public class ActivityStack {
                                           IBinder resultTo, String resultWho, int requestCode, int flags,
                                           Bundle options,
                                           int userId, ActivityRecord sourceRecord, ActivityInfo activityInfo, int launchMode) {
+        if (sourceRecord == null || sourceRecord.processRecord == null
+                || sourceRecord.processRecord.appThread == null) {
+            return startActivityInNewTaskLocked(userId, intent, activityInfo, resultTo, launchMode);
+        }
         ActivityRecord selfRecord = newActivityRecord(intent, activityInfo, resultTo, userId);
         Intent shadow = startActivityProcess(userId, intent, activityInfo, selfRecord);
         shadow.setAction(UUID.randomUUID().toString());
@@ -313,12 +349,13 @@ public class ActivityStack {
             flags &= ~ActivityManagerCompat.START_FLAG_NATIVE_DEBUGGING;
             flags &= ~ActivityManagerCompat.START_FLAG_TRACK_ALLOCATION;
 
-            BRIActivityManager.get(BRActivityManagerNative.get().getDefault()).startActivity(appThread, BlackBoxCore.getHostPkg(), intent,
+            Integer result = BRIActivityManager.get(BRActivityManagerNative.get().getDefault()).startActivity(appThread, BlackBoxCore.getHostPkg(), intent,
                     resolvedType, resultTo, resultWho, requestCode, flags, null, options);
+            return result != null ? result : -1;
         } catch (Throwable e) {
-            e.printStackTrace();
+            Log.e(TAG, "Failed to ask ActivityManager to start " + intent, e);
+            return -1;
         }
-        return 0;
     }
 
     private ActivityRecord getTopActivityRecord() {
@@ -385,11 +422,49 @@ public class ActivityStack {
             for (ActivityRecord activity : task.activities) {
                 if (activity.userId == userId) {
                     if (activity.finished) {
+                        if (activity.processRecord == null || activity.processRecord.bActivityThread == null) {
+                            continue;
+                        }
                         try {
                             activity.processRecord.bActivityThread.finishActivity(activity.token);
                         } catch (RemoteException ignored) {
+                        } catch (RuntimeException error) {
+                            Log.w(TAG, "Could not finish guest activity " + activity.component, error);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    public void removeUser(int userId) {
+        synchronized (mTasks) {
+            for (TaskRecord task : mTasks.values()) {
+                if (task.userId != userId) {
+                    continue;
+                }
+                for (ActivityRecord activity : task.activities) {
+                    activity.finished = true;
+                }
+            }
+        }
+        finishAllActivity(userId);
+
+        synchronized (mTasks) {
+            Iterator<Map.Entry<Integer, TaskRecord>> tasks = mTasks.entrySet().iterator();
+            while (tasks.hasNext()) {
+                if (tasks.next().getValue().userId == userId) {
+                    tasks.remove();
+                }
+            }
+        }
+        synchronized (mLaunchingActivities) {
+            Iterator<ActivityRecord> launching = mLaunchingActivities.iterator();
+            while (launching.hasNext()) {
+                ActivityRecord record = launching.next();
+                if (record.userId == userId) {
+                    mHandler.removeMessages(LAUNCH_TIME_OUT, record);
+                    launching.remove();
                 }
             }
         }
@@ -569,7 +644,19 @@ public class ActivityStack {
 
     @SuppressWarnings("deprecation")
     private void synchronizeTasks() {
-        List<ActivityManager.RecentTaskInfo> recentTasks = mAms.getRecentTasks(100, 0);
+        if (mAms == null) {
+            return;
+        }
+        final List<ActivityManager.RecentTaskInfo> recentTasks;
+        try {
+            recentTasks = mAms.getRecentTasks(100, 0);
+        } catch (RuntimeException error) {
+            Slog.w(TAG, "Could not refresh recent tasks; retaining current task state", error);
+            return;
+        }
+        if (recentTasks == null) {
+            return;
+        }
         Map<Integer, TaskRecord> newTacks = new LinkedHashMap<>();
         for (int i = recentTasks.size() - 1; i >= 0; i--) {
             ActivityManager.RecentTaskInfo next = recentTasks.get(i);

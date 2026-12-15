@@ -12,11 +12,11 @@ class ListViewModel(private val repo: AppsRepository) : BaseViewModel() {
 
     val loadingLiveData = MutableLiveData<Boolean>()
 
-    fun previewInstalledList() {
-        launchOnUI { repo.previewInstallList() }
-    }
-
     fun getInstallAppList(userID: Int) {
-        launchOnUI { repo.getInstalledAppList(userID, loadingLiveData, appsLiveData) }
+        launchOnUI {
+            loadingLiveData.postValue(true)
+            repo.previewInstallList()
+            repo.getInstalledAppList(userID, loadingLiveData, appsLiveData)
+        }
     }
 }

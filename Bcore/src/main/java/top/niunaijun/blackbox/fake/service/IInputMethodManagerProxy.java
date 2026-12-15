@@ -71,7 +71,7 @@ public class IInputMethodManagerProxy extends BinderInvocationStub {
             }
             return result;
         } catch (Throwable e) {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            Throwable cause = findCrossUserImeSecurity(e);
             if (isCrossUserImeSecurity(cause)) {
                 String safeMethodName = methodName != null ? methodName : "unknown";
                 if (isImeStartMethod(methodName)) {
@@ -80,12 +80,12 @@ public class IInputMethodManagerProxy extends BinderInvocationStub {
                     try {
                         return super.invoke(proxy, method, args);
                     } catch (Throwable retryError) {
-                        Throwable retryCause = retryError.getCause() != null ? retryError.getCause() : retryError;
+                        Throwable retryCause = findCrossUserImeSecurity(retryError);
                         if (isCrossUserImeSecurity(retryCause)) {
                             Slog.w(TAG, "IME cross-user enforcement persists in " + safeMethodName + ", returning safe default");
                             return safeReturnValue(method);
                         }
-                        throw retryCause;
+                        throw retryError.getCause() != null ? retryError.getCause() : retryError;
                     }
                 }
                 if (isShowSoftInputMethod(methodName)) {
@@ -101,6 +101,21 @@ public class IInputMethodManagerProxy extends BinderInvocationStub {
             }
             throw e;
         }
+    }
+
+    private static Throwable findCrossUserImeSecurity(Throwable throwable) {
+        Throwable current = throwable;
+        for (int depth = 0; current != null && depth < 16; depth++) {
+            if (isCrossUserImeSecurity(current)) {
+                return current;
+            }
+            Throwable cause = current.getCause();
+            if (cause == current) {
+                break;
+            }
+            current = cause;
+        }
+        return null;
     }
 
     private static void rewriteCallingPackage(Object[] args) {

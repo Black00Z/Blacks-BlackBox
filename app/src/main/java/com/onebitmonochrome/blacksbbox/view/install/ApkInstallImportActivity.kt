@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.lifecycleScope
 import com.onebitmonochrome.blacksbbox.R
@@ -14,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.niunaijun.blackbox.BlackBoxCore
+import java.io.File
 
 class ApkInstallImportActivity : LoadingActivity() {
 
@@ -50,7 +52,17 @@ class ApkInstallImportActivity : LoadingActivity() {
     private fun installApks(userId: Int, uris: List<Uri>) {
         showLoading()
         lifecycleScope.launch {
-            val (successCount, lastError) = withContext(Dispatchers.IO) {
+            val summary = withContext(Dispatchers.IO) {
+                val sharedSources = uris.mapIndexed { index, uri ->
+                    SharedApkSource(
+                        displayName = resolveDisplayName(uri) ?: "shared_$index.apk",
+                        openInputStream = { contentResolver.openInputStream(uri) }
+                    )
+                }
+                if (SharedApkBundle.isSplitApkSet(sharedSources)) {
+                    return@withContext installSharedSplitApkSet(userId, sharedSources)
+                }
+
                 var ok = 0
                 var error: String? = null
                 uris.forEach { uri ->
@@ -68,23 +80,80 @@ class ApkInstallImportActivity : LoadingActivity() {
                         Log.e(TAG, "Install exception: userId=$userId uri=$uri", it)
                     }
                 }
-                ok to error
+                ApkInstallBatchSummary(
+                    totalCount = uris.size,
+                    installedCount = ok,
+                    lastError = error
+                )
             }
 
             hideLoading()
 
-            if (successCount <= 0) {
-                if (lastError.isNullOrBlank()) {
-                    toast(R.string.install_fail_no_msg)
-                } else {
-                    toast(getString(R.string.install_fail, lastError))
+            when (summary.status) {
+                ApkInstallBatchSummary.Status.FAILED -> {
+                    if (summary.lastError.isNullOrBlank()) {
+                        toast(R.string.install_fail_no_msg)
+                    } else {
+                        toast(getString(R.string.install_fail, summary.lastError))
+                    }
                 }
-                finish()
-                return@launch
+                ApkInstallBatchSummary.Status.PARTIAL -> {
+                    toast(
+                        getString(
+                            R.string.apk_install_imported_partial,
+                            summary.installedCount,
+                            summary.totalCount,
+                            summary.failedCount
+                        )
+                    )
+                }
+                ApkInstallBatchSummary.Status.COMPLETE -> {
+                    toast(getString(R.string.apk_install_imported_count, summary.installedCount))
+                }
             }
-
-            toast(getString(R.string.apk_install_imported_count, successCount))
             finish()
+        }
+    }
+
+    private fun installSharedSplitApkSet(
+        userId: Int,
+        sources: List<SharedApkSource>
+    ): ApkInstallBatchSummary {
+        var archive: File? = null
+        return try {
+            val tempArchive = File.createTempFile("blackbox-shared-splits-", ".apks", cacheDir)
+            archive = tempArchive
+            SharedApkBundle.writeArchive(sources, tempArchive)
+            val result = BlackBoxCore.get().installPackageAsUser(tempArchive, userId)
+            if (result.success) {
+                ApkInstallBatchSummary(sources.size, sources.size, null)
+            } else {
+                Log.w(TAG, "Shared split APK install failed for userId=$userId: ${result.msg}")
+                ApkInstallBatchSummary(sources.size, 0, result.msg)
+            }
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not install shared split APK set for userId=$userId", error)
+            ApkInstallBatchSummary(sources.size, 0, error.message)
+        } finally {
+            archive?.let { file ->
+                if (file.exists() && !file.delete()) {
+                    Log.w(TAG, "Could not delete temporary shared APK archive: ${file.absolutePath}")
+                }
+            }
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        return try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameColumn >= 0 && cursor.moveToFirst()) cursor.getString(nameColumn) else null
+                }
+                ?: uri.lastPathSegment
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not resolve shared APK display name for uri=$uri", error)
+            uri.lastPathSegment
         }
     }
 

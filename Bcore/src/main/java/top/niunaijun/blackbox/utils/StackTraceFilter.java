@@ -7,9 +7,19 @@ public class StackTraceFilter {
 
     public static void install() {
         try {
+            Thread.UncaughtExceptionHandler previousHandler = Thread.getDefaultUncaughtExceptionHandler();
+            if (previousHandler == null) {
+                return;
+            }
             Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
-                StackTraceElement[] original = e.getStackTrace();
-                e.setStackTrace(filterStackTrace(original));
+                try {
+                    if (e != null) {
+                        e.setStackTrace(filterStackTrace(e.getStackTrace()));
+                    }
+                } catch (Throwable ignored) {
+                    // Keep the original crash handling if filtering itself fails.
+                }
+                previousHandler.uncaughtException(t, e);
             });
         } catch (Throwable ignored) {}
     }

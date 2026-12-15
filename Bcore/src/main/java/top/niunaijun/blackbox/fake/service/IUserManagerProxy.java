@@ -67,6 +67,22 @@ public class IUserManagerProxy extends BinderInvocationStub {
         }
     }
 
+    @ProxyMethod("getProfileIds")
+    public static class GetProfileIds extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) {
+            // UserManager.getUserProfiles() reaches this binder method on Android 13+.
+            // Do not delegate a virtual user ID to the host UserManagerService: its
+            // cross-user permission check rejects the sandbox caller and can crash
+            // Chromium browsers during first-run. BlackBox has no host-profile
+            // relationship for virtual users, so expose only this guest's own ID.
+            int virtualUserId = BActivityThread.getUserId();
+            int requestedUserId = args != null && args.length > 0 && args[0] instanceof Integer
+                    ? (Integer) args[0] : virtualUserId;
+            return requestedUserId == virtualUserId ? new int[]{virtualUserId} : new int[0];
+        }
+    }
+
     @ProxyMethod("getUsers")
     public static class getUsers extends MethodHook {
         @Override

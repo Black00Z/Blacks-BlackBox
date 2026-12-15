@@ -28,6 +28,10 @@ interface IBPackageManagerService {
     ActivityInfo getReceiverInfo(in ComponentName componentName, int flags, int userId);
     ActivityInfo getActivityInfo(in ComponentName component, int flags, int userId);
     ProviderInfo getProviderInfo(in ComponentName component, int flags, int userId);
+    void setApplicationEnabledSetting(String packageName, int newState, int flags, int userId);
+    int getApplicationEnabledSetting(String packageName, int userId);
+    void setComponentEnabledSetting(in ComponentName componentName, int newState, int flags, int userId);
+    int getComponentEnabledSetting(in ComponentName componentName, int userId);
     List<ApplicationInfo> getInstalledApplications(int flags, int userId);
     List<PackageInfo> getInstalledPackages(int flags, int userId);
 
@@ -46,4 +50,7 @@ interface IBPackageManagerService {
     boolean isInstalled(String packageName, int userId);
     List<InstalledPackage> getInstalledPackagesAsUser(int userId);
     String[] getPackagesForUid(int uid, int userId);
+
+    InstallResult installPackageForRestore(String file, in InstallOption option, int userId, String restoreInstallId);
+    String getPackageRestoreInstallId(String packageName, int userId);
 }

@@ -2,6 +2,7 @@ package com.onebitmonochrome.blacksbbox.view.gallery
 
 import android.content.Context
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Intent
 import android.content.pm.ResolveInfo
 import android.net.Uri
@@ -105,7 +106,11 @@ class BlackBoxGalleryPreviewActivity : LoadingActivity() {
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = mimeType
             putExtra(Intent.EXTRA_STREAM, entry.publicUri)
-            clipData = ClipData.newUri(contentResolver, entry.displayName ?: "media", entry.publicUri)
+            clipData = ClipData(
+                entry.displayName ?: "media",
+                arrayOf(mimeType, ClipDescription.MIMETYPE_TEXT_URILIST),
+                ClipData.Item(entry.publicUri)
+            )
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 

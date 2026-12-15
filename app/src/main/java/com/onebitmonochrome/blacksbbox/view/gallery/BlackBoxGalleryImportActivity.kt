@@ -65,7 +65,6 @@ class BlackBoxGalleryImportActivity : LoadingActivity() {
                     }
                 }
                 if (successCount > 0) {
-                    BlackBoxMediaStore.rescanUser(userId)
                     BlackBoxGuestGalleryInstaller.ensureInstalled(this@BlackBoxGalleryImportActivity, userId)
                 }
                 successCount

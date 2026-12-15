@@ -8,7 +8,7 @@ import top.niunaijun.blackreflection.annotation.BField;
 @BClassName("android.telephony.CellIdentityGsm")
 public interface CellIdentityGsm {
     @BConstructor
-    CellIdentityGsm _new();
+    android.telephony.CellIdentityGsm _new();
 
     @BField
     int mCid();
@@ -21,4 +21,10 @@ public interface CellIdentityGsm {
 
     @BField
     int mMnc();
+
+    @BField
+    String mMccStr();
+
+    @BField
+    String mMncStr();
 }

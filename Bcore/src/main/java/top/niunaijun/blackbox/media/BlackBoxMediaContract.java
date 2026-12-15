@@ -6,6 +6,8 @@ import android.text.TextUtils;
 import android.webkit.MimeTypeMap;
 
 import java.io.File;
+import java.util.List;
+import java.util.Locale;
 
 import top.niunaijun.blackbox.BlackBoxCore;
 
@@ -46,7 +48,8 @@ public final class BlackBoxMediaContract {
     public static final String STATE_COL_ROOT_PATH = "root_path";
     public static final String STATE_COL_ROOT_LAST_MODIFIED = "root_last_modified";
     public static final String STATE_COL_FILE_COUNT = "file_count";
-    public static final String STATE_COL_MAX_MODIFIED = "max_modified";
+    public static final String STATE_COL_FINGERPRINT = "max_modified";
+    public static final String STATE_COL_MAX_MODIFIED = STATE_COL_FINGERPRINT;
 
     private BlackBoxMediaContract() {
     }
@@ -59,10 +62,16 @@ public final class BlackBoxMediaContract {
         if (uri == null) {
             return null;
         }
-        return uri.buildUpon()
-                .authority(getPrivateAuthority())
-                .appendQueryParameter(USER_ID_QUERY_PARAM, String.valueOf(userId))
-                .build();
+        Uri.Builder builder = uri.buildUpon().authority(getPrivateAuthority()).clearQuery();
+        for (String name : uri.getQueryParameterNames()) {
+            if (USER_ID_QUERY_PARAM.equals(name)) {
+                continue;
+            }
+            for (String value : uri.getQueryParameters(name)) {
+                builder.appendQueryParameter(name, value);
+            }
+        }
+        return builder.appendQueryParameter(USER_ID_QUERY_PARAM, String.valueOf(userId)).build();
     }
 
     public static Uri toPublicUri(Uri uri) {
@@ -85,12 +94,17 @@ public final class BlackBoxMediaContract {
         if (uri == null) {
             return 0;
         }
-        String userId = uri.getQueryParameter(USER_ID_QUERY_PARAM);
+        List<String> userIds = uri.getQueryParameters(USER_ID_QUERY_PARAM);
+        if (userIds.size() > 1) {
+            return 0;
+        }
+        String userId = userIds.isEmpty() ? null : userIds.get(0);
         if (TextUtils.isEmpty(userId)) {
             return 0;
         }
         try {
-            return Integer.parseInt(userId);
+            int parsed = Integer.parseInt(userId);
+            return parsed >= 0 ? parsed : 0;
         } catch (NumberFormatException ignored) {
             return 0;
         }
@@ -100,10 +114,11 @@ public final class BlackBoxMediaContract {
         if (TextUtils.isEmpty(mimeType)) {
             return MediaStore.Files.FileColumns.MEDIA_TYPE_NONE;
         }
-        if (mimeType.startsWith("image/")) {
+        String normalizedMimeType = mimeType.toLowerCase(Locale.ROOT);
+        if (normalizedMimeType.startsWith("image/")) {
             return MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE;
         }
-        if (mimeType.startsWith("video/")) {
+        if (normalizedMimeType.startsWith("video/")) {
             return MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO;
         }
         return MediaStore.Files.FileColumns.MEDIA_TYPE_NONE;

@@ -73,38 +73,51 @@ public class BLocationManagerService extends IBLocationManagerService.Stub imple
     public void setPattern(int userId, String pkg, int pattern) {
         synchronized (mLocationConfigs) {
             getOrCreateConfig(userId, pkg).pattern = pattern;
-            save();
         }
+        save();
     }
 
     @Override
     public void setCell(int userId, String pkg, BCell cell) {
         synchronized (mLocationConfigs) {
             getOrCreateConfig(userId, pkg).cell = cell;
-            save();
         }
+        save();
     }
 
     @Override
     public void setAllCell(int userId, String pkg, List<BCell> cells) {
         synchronized (mLocationConfigs) {
             getOrCreateConfig(userId, pkg).allCell = cells;
-            save();
         }
+        save();
     }
 
     @Override
     public void setNeighboringCell(int userId, String pkg, List<BCell> cells) {
         synchronized (mLocationConfigs) {
-            getOrCreateConfig(userId, pkg).allCell = cells;
-            save();
+            getOrCreateConfig(userId, pkg).neighboringCellInfo = cells;
         }
+        save();
     }
 
     @Override
     public List<BCell> getNeighboringCell(int userId, String pkg) {
+        int pattern;
+        List<BCell> neighboringCellInfo;
         synchronized (mLocationConfigs) {
-            return getOrCreateConfig(userId, pkg).allCell;
+            BLocationConfig config = getOrCreateConfig(userId, pkg);
+            pattern = config.pattern;
+            neighboringCellInfo = config.neighboringCellInfo;
+        }
+        switch (pattern) {
+            case BLocationManager.OWN_MODE:
+                return neighboringCellInfo;
+            case BLocationManager.GLOBAL_MODE:
+                return getGlobalNeighboringCell();
+            case BLocationManager.CLOSE_MODE:
+            default:
+                return null;
         }
     }
 
@@ -141,12 +154,20 @@ public class BLocationManagerService extends IBLocationManagerService.Stub imple
 
     @Override
     public BCell getCell(int userId, String pkg) {
-        BLocationConfig config = getOrCreateConfig(userId, pkg);
-        switch (config.pattern) {
+        int pattern;
+        BCell cell;
+        synchronized (mLocationConfigs) {
+            BLocationConfig config = getOrCreateConfig(userId, pkg);
+            pattern = config.pattern;
+            cell = config.cell;
+        }
+        switch (pattern) {
             case BLocationManager.OWN_MODE:
-                return config.cell;
+                return cell;
             case BLocationManager.GLOBAL_MODE:
-                return mGlobalConfig.cell;
+                synchronized (mGlobalConfig) {
+                    return mGlobalConfig.cell;
+                }
             case BLocationManager.CLOSE_MODE:
             default:
                 return null;
@@ -155,12 +176,20 @@ public class BLocationManagerService extends IBLocationManagerService.Stub imple
 
     @Override
     public List<BCell> getAllCell(int userId, String pkg) {
-        BLocationConfig config = getOrCreateConfig(userId, pkg);
-        switch (config.pattern) {
+        int pattern;
+        List<BCell> cells;
+        synchronized (mLocationConfigs) {
+            BLocationConfig config = getOrCreateConfig(userId, pkg);
+            pattern = config.pattern;
+            cells = config.allCell;
+        }
+        switch (pattern) {
             case BLocationManager.OWN_MODE:
-                return config.allCell;
+                return cells;
             case BLocationManager.GLOBAL_MODE:
-                return mGlobalConfig.allCell;
+                synchronized (mGlobalConfig) {
+                    return mGlobalConfig.allCell;
+                }
             case BLocationManager.CLOSE_MODE:
             default:
                 return null;
@@ -171,19 +200,27 @@ public class BLocationManagerService extends IBLocationManagerService.Stub imple
     public void setLocation(int userId, String pkg, BLocation location) {
         synchronized (mLocationConfigs) {
             getOrCreateConfig(userId, pkg).location = location;
-            save();
-            Slog.i(TAG, "setLocation userId=" + userId + " pkg=" + pkg + " loc=" + (location != null ? location.toString() : "null"));
         }
+        save();
+        Slog.i(TAG, "setLocation userId=" + userId + " pkg=" + pkg + " loc=" + (location != null ? location.toString() : "null"));
     }
 
     @Override
     public BLocation getLocation(int userId, String pkg) {
-        BLocationConfig config = getOrCreateConfig(userId, pkg);
-        switch (config.pattern) {
+        int pattern;
+        BLocation location;
+        synchronized (mLocationConfigs) {
+            BLocationConfig config = getOrCreateConfig(userId, pkg);
+            pattern = config.pattern;
+            location = config.location;
+        }
+        switch (pattern) {
             case BLocationManager.OWN_MODE:
-                return config.location;
+                return location;
             case BLocationManager.GLOBAL_MODE:
-                return mGlobalConfig.location;
+                synchronized (mGlobalConfig) {
+                    return mGlobalConfig.location;
+                }
             case BLocationManager.CLOSE_MODE:
             default:
                 return null;
@@ -292,7 +329,13 @@ public class BLocationManagerService extends IBLocationManagerService.Stub imple
                     atomicFile.finishWrite(fileOutputStream);
                 } catch (Throwable e) {
                     e.printStackTrace();
-                    atomicFile.failWrite(fileOutputStream);
+                    if (fileOutputStream != null) {
+                        try {
+                            atomicFile.failWrite(fileOutputStream);
+                        } catch (Throwable failError) {
+                            e.addSuppressed(failError);
+                        }
+                    }
                 } finally {
                     parcel.recycle();
                     CloseUtils.close(fileOutputStream);

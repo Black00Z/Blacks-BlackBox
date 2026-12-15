@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.core.system.user.BUserHandle;
@@ -18,9 +19,15 @@ import top.niunaijun.blackbox.utils.BzFileUtils;
 
 
 public class BPackageSettings implements Parcelable {
+    private static final int RESTORE_INSTALL_ID_TRAILER_MAGIC = 0x42525349;
+    private static final int RESTORE_INSTALL_ID_TRAILER_VERSION = 1;
+    private static final Pattern RESTORE_INSTALL_ID_PATTERN = Pattern.compile(
+            "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+
     public BPackage pkg;
     public int appId;
     public InstallOption installOption;
+    private String restoreInstallId;
     public Map<Integer, BPackageUserState> userState = new HashMap<>();
     static final BPackageUserState DEFAULT_USER_STATE = new BPackageUserState();
 
@@ -29,6 +36,52 @@ public class BPackageSettings implements Parcelable {
 
     public List<BPackageUserState> getUserState() {
         return new ArrayList<>(userState.values());
+    }
+
+    public String getRestoreInstallId() {
+        return restoreInstallId;
+    }
+
+    public void setRestoreInstallId(String restoreInstallId) {
+        if (restoreInstallId != null && !isValidRestoreInstallId(restoreInstallId)) {
+            throw new IllegalArgumentException("Invalid restore install UUID");
+        }
+        this.restoreInstallId = restoreInstallId;
+    }
+
+    public static boolean isValidRestoreInstallId(String restoreInstallId) {
+        return restoreInstallId != null && RESTORE_INSTALL_ID_PATTERN.matcher(restoreInstallId).matches();
+    }
+
+    static String readOptionalRestoreInstallIdTrailer(Parcel in) {
+        if (in.dataAvail() == 0) {
+            return null;
+        }
+        if (in.dataAvail() < 8) {
+            throw new IllegalArgumentException("Malformed package settings trailer");
+        }
+        int magic = in.readInt();
+        int version = in.readInt();
+        String restoreInstallId = in.readString();
+        if (magic != RESTORE_INSTALL_ID_TRAILER_MAGIC
+                || version != RESTORE_INSTALL_ID_TRAILER_VERSION
+                || !isValidRestoreInstallId(restoreInstallId)
+                || in.dataAvail() != 0) {
+            throw new IllegalArgumentException("Malformed package settings trailer");
+        }
+        return restoreInstallId;
+    }
+
+    private void writeRestoreInstallIdTrailer(Parcel dest) {
+        if (restoreInstallId == null) {
+            return;
+        }
+        if (!isValidRestoreInstallId(restoreInstallId)) {
+            throw new IllegalArgumentException("Invalid restore install UUID");
+        }
+        dest.writeInt(RESTORE_INSTALL_ID_TRAILER_MAGIC);
+        dest.writeInt(RESTORE_INSTALL_ID_TRAILER_VERSION);
+        dest.writeString(restoreInstallId);
     }
 
     public List<Integer> getUserIds() {
@@ -65,6 +118,9 @@ public class BPackageSettings implements Parcelable {
 
     public BPackageUserState readUserState(int userId) {
         BPackageUserState state = userState.get(userId);
+        if (state == null && userId >= 0) {
+            state = userState.get(BUserHandle.USER_ALL);
+        }
         if (state == null) {
             state = new BPackageUserState();
         }
@@ -93,6 +149,7 @@ public class BPackageSettings implements Parcelable {
             FileOutputStream fileOutputStream = null;
             try {
                 writeToParcel(parcel, 0);
+                writeRestoreInstallIdTrailer(parcel);
                 parcel.setDataPosition(0);
                 fileOutputStream = atomicFile.startWrite();
                 BzFileUtils.writeParcelToOutput(parcel, fileOutputStream);
@@ -100,7 +157,13 @@ public class BPackageSettings implements Parcelable {
                 return true;
             } catch (Throwable e) {
                 e.printStackTrace();
-                atomicFile.failWrite(fileOutputStream);
+                if (fileOutputStream != null) {
+                    try {
+                        atomicFile.failWrite(fileOutputStream);
+                    } catch (Throwable failError) {
+                        e.addSuppressed(failError);
+                    }
+                }
                 return false;
             } finally {
                 parcel.recycle();

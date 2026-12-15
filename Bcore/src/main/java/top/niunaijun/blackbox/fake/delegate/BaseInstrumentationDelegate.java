@@ -6,6 +6,7 @@ import android.app.Activity;
 import android.app.Application;
 import android.app.Fragment;
 import android.app.Instrumentation;
+import android.app.role.RoleManager;
 import android.app.UiAutomation;
 import android.content.ComponentName;
 import android.content.Context;
@@ -14,6 +15,8 @@ import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.provider.Settings;
+import android.util.Log;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -28,6 +31,9 @@ import top.niunaijun.blackbox.app.configuration.AppLifecycleCallback;
 import top.niunaijun.blackbox.utils.Reflector;
 
 public class BaseInstrumentationDelegate extends Instrumentation {
+
+    private static final String TAG = "BaseInstrumentationDelegate";
+    private static final String ACTION_REQUEST_ROLE = "android.app.role.action.REQUEST_ROLE";
 
     protected Instrumentation mBaseInstrumentation;
 
@@ -509,7 +515,47 @@ public class BaseInstrumentationDelegate extends Instrumentation {
         intent.setComponent(new ComponentName(activityInfo.packageName, activityInfo.name));
     }
 
+    private boolean isGuestDefaultAppsSettingsIntent(Intent intent) {
+        if (intent == null || !Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS.equals(intent.getAction())) {
+            return false;
+        }
+        String guestPackage = BActivityThread.getAppPackageName();
+        int userId = BActivityThread.getUserId();
+        return guestPackage != null && BlackBoxCore.get().isInstalled(guestPackage, userId);
+    }
+
+    private boolean isGuestBrowserRoleRequest(Intent intent) {
+        if (intent == null
+                || !ACTION_REQUEST_ROLE.equals(intent.getAction())
+                || !RoleManager.ROLE_BROWSER.equals(
+                        intent.getStringExtra("android.intent.extra.ROLE_NAME"))) {
+            return false;
+        }
+        String guestPackage = BActivityThread.getAppPackageName();
+        int userId = BActivityThread.getUserId();
+        return guestPackage != null && BlackBoxCore.get().isInstalled(guestPackage, userId);
+    }
+
+    private ActivityResult cancelGuestDefaultAppsSettings(Intent intent, int requestCode) {
+        Log.i(TAG, "Blocked guest default-app settings launch: package="
+                + BActivityThread.getAppPackageName() + ", requestCode=" + requestCode
+                + ", action=" + intent.getAction());
+        return requestCode >= 0 ? new ActivityResult(Activity.RESULT_CANCELED, null) : null;
+    }
+
+    private ActivityResult cancelGuestBrowserRoleRequest(Intent intent, int requestCode) {
+        Log.i(TAG, "Declining host browser-role request for guest="
+                + BActivityThread.getAppPackageName() + ", requestCode=" + requestCode);
+        return requestCode >= 0 ? new ActivityResult(Activity.RESULT_CANCELED, null) : null;
+    }
+
     public ActivityResult execStartActivity(Context context, IBinder binder, IBinder binder1, Activity activity, Intent intent, int i, Bundle bundle) throws Throwable {
+        if (isGuestBrowserRoleRequest(intent)) {
+            return cancelGuestBrowserRoleRequest(intent, i);
+        }
+        if (isGuestDefaultAppsSettingsIntent(intent)) {
+            return cancelGuestDefaultAppsSettings(intent, i);
+        }
         resolveVirtualActivityIntent(context, intent);
         return invokeExecStartActivity(mBaseInstrumentation,
                 Context.class,
@@ -522,6 +568,12 @@ public class BaseInstrumentationDelegate extends Instrumentation {
     }
 
     public ActivityResult execStartActivity(Context context, IBinder binder, IBinder binder1, String str, Intent intent, int i, Bundle bundle) throws Throwable {
+        if (isGuestBrowserRoleRequest(intent)) {
+            return cancelGuestBrowserRoleRequest(intent, i);
+        }
+        if (isGuestDefaultAppsSettingsIntent(intent)) {
+            return cancelGuestDefaultAppsSettings(intent, i);
+        }
         resolveVirtualActivityIntent(context, intent);
         return invokeExecStartActivity(mBaseInstrumentation,
                 Context.class,
@@ -534,6 +586,12 @@ public class BaseInstrumentationDelegate extends Instrumentation {
     }
 
     public ActivityResult execStartActivity(Context context, IBinder binder, IBinder binder1, Fragment fragment, Intent intent, int i) throws Throwable {
+        if (isGuestBrowserRoleRequest(intent)) {
+            return cancelGuestBrowserRoleRequest(intent, i);
+        }
+        if (isGuestDefaultAppsSettingsIntent(intent)) {
+            return cancelGuestDefaultAppsSettings(intent, i);
+        }
         resolveVirtualActivityIntent(context, intent);
         return invokeExecStartActivity(mBaseInstrumentation,
                 Context.class,
@@ -545,6 +603,12 @@ public class BaseInstrumentationDelegate extends Instrumentation {
     }
 
     public ActivityResult execStartActivity(Context context, IBinder binder, IBinder binder1, Activity activity, Intent intent, int i) throws Throwable {
+        if (isGuestBrowserRoleRequest(intent)) {
+            return cancelGuestBrowserRoleRequest(intent, i);
+        }
+        if (isGuestDefaultAppsSettingsIntent(intent)) {
+            return cancelGuestDefaultAppsSettings(intent, i);
+        }
         resolveVirtualActivityIntent(context, intent);
         return invokeExecStartActivity(mBaseInstrumentation,
                 Context.class,
@@ -556,6 +620,12 @@ public class BaseInstrumentationDelegate extends Instrumentation {
     }
 
     public ActivityResult execStartActivity(Context context, IBinder binder, IBinder binder1, Fragment fragment, Intent intent, int i, Bundle bundle) throws Throwable {
+        if (isGuestBrowserRoleRequest(intent)) {
+            return cancelGuestBrowserRoleRequest(intent, i);
+        }
+        if (isGuestDefaultAppsSettingsIntent(intent)) {
+            return cancelGuestDefaultAppsSettings(intent, i);
+        }
         resolveVirtualActivityIntent(context, intent);
         return invokeExecStartActivity(mBaseInstrumentation,
                 Context.class,
@@ -569,6 +639,12 @@ public class BaseInstrumentationDelegate extends Instrumentation {
 
     @TargetApi(Build.VERSION_CODES.JELLY_BEAN_MR1)
     public ActivityResult execStartActivity(Context context, IBinder iBinder, IBinder iBinder2, Activity activity, Intent intent, int i, Bundle bundle, UserHandle userHandle) throws Throwable {
+        if (isGuestBrowserRoleRequest(intent)) {
+            return cancelGuestBrowserRoleRequest(intent, i);
+        }
+        if (isGuestDefaultAppsSettingsIntent(intent)) {
+            return cancelGuestDefaultAppsSettings(intent, i);
+        }
         resolveVirtualActivityIntent(context, intent);
         return invokeExecStartActivity(mBaseInstrumentation,
                 Context.class,

@@ -2,7 +2,6 @@ package top.niunaijun.blackbox.fake.frameworks;
 
 import android.os.DeadObjectException;
 import android.os.RemoteException;
-import android.util.Log;
 
 import java.util.Collections;
 import java.util.List;
@@ -57,27 +56,32 @@ public class BUserManager extends BlackManager<IBUserManagerService> {
     public void deleteUser(int userId) {
         try {
             IBUserManagerService service = getService();
-            if (service != null) {
-                service.deleteUser(userId);
-            } else {
-                Slog.w(TAG, "UserManager service is null, cannot delete user");
+            if (service == null) {
+                throw new IllegalStateException("UserManager service is unavailable; cannot delete user "
+                        + userId);
             }
+            service.deleteUser(userId);
         } catch (DeadObjectException e) {
             Slog.w(TAG, "UserManager service died during deleteUser, clearing cache and retrying", e);
             clearServiceCache();
             try {
                 Thread.sleep(100);
                 IBUserManagerService service = getService();
-                if (service != null) {
-                    service.deleteUser(userId);
+                if (service == null) {
+                    throw new IllegalStateException("UserManager service is unavailable after retry; "
+                            + "cannot delete user " + userId);
                 }
-            } catch (Exception retryException) {
-                Slog.e(TAG, "Failed to delete user after retry", retryException);
+                service.deleteUser(userId);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while retrying deletion of user " + userId,
+                        interrupted);
+            } catch (RemoteException retryException) {
+                throw new IllegalStateException("Failed to delete user " + userId + " after retry",
+                        retryException);
             }
         } catch (RemoteException e) {
-            Slog.e(TAG, "RemoteException in deleteUser", e);
-        } catch (Exception e) {
-            Slog.e(TAG, "Unexpected error in deleteUser", e);
+            throw new IllegalStateException("Failed to delete user " + userId, e);
         }
     }
 

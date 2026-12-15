@@ -8,7 +8,7 @@ import top.niunaijun.blackreflection.annotation.BField;
 @BClassName("android.telephony.CellSignalStrengthCdma")
 public interface CellSignalStrengthCdma {
     @BConstructor
-    CellSignalStrengthCdma _new();
+    android.telephony.CellSignalStrengthCdma _new();
 
     @BField
     int mCdmaDbm();

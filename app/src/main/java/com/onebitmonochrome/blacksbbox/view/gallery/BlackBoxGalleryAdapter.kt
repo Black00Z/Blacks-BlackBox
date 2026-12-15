@@ -9,6 +9,13 @@ import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
 import com.onebitmonochrome.blacksbbox.databinding.ItemBlackboxGalleryMediaBinding
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.niunaijun.blackbox.media.BlackBoxMediaEntry
 
 class BlackBoxGalleryAdapter(
@@ -16,6 +23,7 @@ class BlackBoxGalleryAdapter(
 ) : RecyclerView.Adapter<BlackBoxGalleryAdapter.MediaViewHolder>() {
 
     private val items = mutableListOf<BlackBoxMediaEntry>()
+    private var thumbnailScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     fun submit(entries: List<BlackBoxMediaEntry>) {
         items.clear()
@@ -33,20 +41,52 @@ class BlackBoxGalleryAdapter(
     }
 
     override fun onBindViewHolder(holder: MediaViewHolder, position: Int) {
-        holder.bind(items[position], onClicked)
+        holder.bind(items[position], onClicked, thumbnailScope)
     }
 
     override fun getItemCount(): Int = items.size
 
+    override fun onViewRecycled(holder: MediaViewHolder) {
+        holder.clearThumbnail()
+        super.onViewRecycled(holder)
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        thumbnailScope.cancel()
+        thumbnailScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        super.onDetachedFromRecyclerView(recyclerView)
+    }
+
     class MediaViewHolder(
         private val binding: ItemBlackboxGalleryMediaBinding
     ) : RecyclerView.ViewHolder(binding.root) {
+        private var thumbnailJob: Job? = null
+        private var bindToken = 0
 
-        fun bind(entry: BlackBoxMediaEntry, onClicked: (BlackBoxMediaEntry) -> Unit) {
+        fun bind(entry: BlackBoxMediaEntry, onClicked: (BlackBoxMediaEntry) -> Unit, scope: CoroutineScope) {
+            thumbnailJob?.cancel()
+            val token = ++bindToken
             binding.fileNameView.text = entry.displayName
             binding.videoBadge.visibility = if (entry.isVideo) android.view.View.VISIBLE else android.view.View.GONE
-            binding.thumbnailView.setImageBitmap(loadThumbnail(entry))
+            binding.thumbnailView.setImageDrawable(null)
+            thumbnailJob = scope.launch {
+                val bitmap = try {
+                    withContext(Dispatchers.IO) { loadThumbnail(entry) }
+                } catch (_: Exception) {
+                    null
+                }
+                if (token == bindToken) {
+                    binding.thumbnailView.setImageBitmap(bitmap)
+                }
+            }
             binding.root.setOnClickListener { onClicked(entry) }
+        }
+
+        fun clearThumbnail() {
+            bindToken++
+            thumbnailJob?.cancel()
+            thumbnailJob = null
+            binding.thumbnailView.setImageDrawable(null)
         }
 
         private fun loadThumbnail(entry: BlackBoxMediaEntry): Bitmap? {

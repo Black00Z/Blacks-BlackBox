@@ -5,7 +5,10 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Parcel;
+import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 import android.text.TextUtils;
 
 import java.io.BufferedOutputStream;
@@ -23,6 +26,7 @@ import java.nio.ByteOrder;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.ReadableByteChannel;
+import java.nio.file.Files;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -125,14 +129,87 @@ public class BzFileUtils {
     public static boolean isSymlink(File file) throws IOException {
         if (file == null)
             throw new NullPointerException("File must not be null");
-        File canon;
-        if (file.getParent() == null) {
-            canon = file;
-        } else {
-            File canonDir = file.getParentFile().getCanonicalFile();
-            canon = new File(canonDir, file.getName());
+
+        int sdkVersion = Build.VERSION.SDK_INT;
+        if (sdkVersion == 0 || sdkVersion >= Build.VERSION_CODES.O) {
+            return NioSymlinkApi.isSymlink(file);
         }
-        return !canon.getCanonicalFile().equals(canon.getAbsoluteFile());
+
+        try {
+            StructStat stat = Os.lstat(file.getAbsolutePath());
+            return (stat.st_mode & OsConstants.S_IFMT) == OsConstants.S_IFLNK;
+        } catch (ErrnoException error) {
+            if (error.errno == OsConstants.ENOENT) {
+                return false;
+            }
+            throw new IOException("Could not inspect path for symlink: " + file, error);
+        }
+    }
+
+    private static final class NioSymlinkApi {
+        private static boolean isSymlink(File file) {
+            return Files.isSymbolicLink(file.toPath());
+        }
+    }
+
+    /** Returns true for existing paths, including dangling symlinks that File.exists() misses. */
+    public static boolean existsOrIsSymlink(File file) {
+        if (file == null) {
+            return false;
+        }
+        if (file.exists()) {
+            return true;
+        }
+        try {
+            return isSymlink(file);
+        } catch (IOException | SecurityException error) {
+            // Treat an uninspectable path as present so callers fail closed.
+            return true;
+        }
+    }
+
+    /** Checks that a target stays below a trusted root and has no symlinked component beneath it. */
+    public static boolean isContainedWithoutSymlinks(File trustedRoot, File target) throws IOException {
+        if (trustedRoot == null || target == null) {
+            return false;
+        }
+
+        File absoluteRoot = trustedRoot.getAbsoluteFile();
+        File absoluteTarget = target.getAbsoluteFile();
+        String rootPath = absoluteRoot.getPath();
+        String targetPath = absoluteTarget.getPath();
+        String rootPrefix = rootPath.endsWith(File.separator) ? rootPath : rootPath + File.separator;
+        if (!targetPath.equals(rootPath) && !targetPath.startsWith(rootPrefix)) {
+            return false;
+        }
+
+        String canonicalRoot = trustedRoot.getCanonicalPath();
+        String canonicalTarget = target.getCanonicalPath();
+        String canonicalPrefix = canonicalRoot.endsWith(File.separator)
+                ? canonicalRoot : canonicalRoot + File.separator;
+        if (!canonicalTarget.equals(canonicalRoot) && !canonicalTarget.startsWith(canonicalPrefix)) {
+            return false;
+        }
+
+        if (isSymlink(absoluteRoot)) {
+            return false;
+        }
+        String relativePath = targetPath.equals(rootPath)
+                ? "" : targetPath.substring(rootPrefix.length());
+        File current = absoluteRoot;
+        for (String component : relativePath.split(java.util.regex.Pattern.quote(File.separator))) {
+            if (component.isEmpty() || ".".equals(component)) {
+                continue;
+            }
+            if ("..".equals(component)) {
+                return false;
+            }
+            current = new File(current, component);
+            if (isSymlink(current)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static void writeParcelToFile(Parcel p, File file) throws IOException {
@@ -158,8 +235,16 @@ public class BzFileUtils {
     }
 
     public static int deleteDir(File dir) {
-        if (dir == null || !dir.exists()) {
+        if (dir == null) {
             return 0;
+        }
+        if (!dir.exists()) {
+            // delete() is harmless for a missing path and is needed to unlink a dangling symlink.
+            try {
+                return dir.delete() ? 1 : 0;
+            } catch (SecurityException ignored) {
+                return 0;
+            }
         }
 
         int deleted = 0;
@@ -212,22 +297,66 @@ public class BzFileUtils {
         }
     }
 
+    public static void copyFileOrThrow(InputStream inputStream, File target) throws IOException {
+        copyFileOrThrow(inputStream, target, Long.MAX_VALUE);
+    }
+
+    public static long copyFileOrThrow(InputStream inputStream, File target, long maxBytes)
+            throws IOException {
+        if (inputStream == null) {
+            throw new IOException("Input stream is null");
+        }
+        if (target == null) {
+            closeQuietly(inputStream);
+            throw new IOException("Target file is null");
+        }
+        if (maxBytes < 0) {
+            closeQuietly(inputStream);
+            throw new IOException("Maximum copy size cannot be negative");
+        }
+        long copiedBytes = 0;
+        boolean copied = false;
+        boolean targetOpened = false;
+        try (InputStream input = inputStream) {
+            try (OutputStream output = new BufferedOutputStream(new FileOutputStream(target))) {
+                targetOpened = true;
+                byte[] buffer = new byte[IO_BUFFER_SIZE];
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                    if (read > maxBytes - copiedBytes) {
+                        throw new IOException("Input exceeds the maximum allowed size of "
+                                + maxBytes + " bytes");
+                    }
+                    output.write(buffer, 0, read);
+                    copiedBytes += read;
+                }
+            }
+            copied = true;
+            return copiedBytes;
+        } finally {
+            if (!copied && targetOpened && target.exists()) {
+                // Do not leave a truncated file that a caller might mistake for a successful copy.
+                target.delete();
+            }
+        }
+    }
+
     public static void copyFile(File source, File target) throws IOException {
         if (source == null || target == null) {
             return;
         }
-        try (FileInputStream in = new FileInputStream(source);
-             FileOutputStream out = new FileOutputStream(target);
-             FileChannel src = in.getChannel();
-             FileChannel dst = out.getChannel()) {
-            long size = src.size();
-            long pos = 0L;
-            while (pos < size) {
-                long copied = src.transferTo(pos, size - pos, dst);
-                if (copied <= 0) {
-                    break;
-                }
-                pos += copied;
+        boolean copied = false;
+        boolean targetOpened = false;
+        try (InputStream input = new FileInputStream(source)) {
+            try (OutputStream output = new BufferedOutputStream(new FileOutputStream(target))) {
+                targetOpened = true;
+                pump(input, output);
+                output.flush();
+                copied = true;
+            }
+        } finally {
+            if (!copied && targetOpened && target.exists()) {
+                target.delete();
             }
         }
     }
@@ -266,10 +395,15 @@ public class BzFileUtils {
     }
 
     private static boolean isDirectorySymlinkQuietly(File dir) {
+        return isSymlinkQuietly(dir);
+    }
+
+    private static boolean isSymlinkQuietly(File file) {
         try {
-            return isSymlink(dir);
-        } catch (Throwable ignored) {
-            return false;
+            return isSymlink(file);
+        } catch (IOException | RuntimeException ignored) {
+            // If the path cannot be inspected, never recurse through it as a directory.
+            return true;
         }
     }
 

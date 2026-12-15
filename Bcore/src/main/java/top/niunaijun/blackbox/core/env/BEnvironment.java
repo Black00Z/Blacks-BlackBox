@@ -55,6 +55,10 @@ public class BEnvironment {
         return new File(getSystemDir(), "uid.conf");
     }
 
+    public static File getAppIdRegistryJournal() {
+        return new File(getSystemDir(), "app-id-registry.journal");
+    }
+
     public static File getSharedUserConf() {
         return new File(getSystemDir(), "shared-user.conf");
     }
@@ -67,6 +71,18 @@ public class BEnvironment {
         return new File(getSystemDir(), "fake-location.conf");
     }
 
+    public static File getPackageEnabledConf() {
+        return new File(getSystemDir(), "package-enabled.conf");
+    }
+
+    public static File getUninstallJournalDir() {
+        return new File(getSystemDir(), "uninstall-transactions");
+    }
+
+    public static File getUserDeletionJournalFile() {
+        return new File(getSystemDir(), "user-deletions.journal");
+    }
+
     public static File getPackageConf(String packageName) {
         return new File(getAppDir(packageName), "package.conf");
     }
@@ -77,6 +93,10 @@ public class BEnvironment {
 
     public static File getUserDir(int userId) {
         return new File(sVirtualRoot, String.format(Locale.CHINA, "data/user/%d", userId));
+    }
+
+    public static File getDeUserDir(int userId) {
+        return new File(sVirtualRoot, String.format(Locale.CHINA, "data/user_de/%d", userId));
     }
 
     public static File getExternalObbDir(String packageName, int userId) {

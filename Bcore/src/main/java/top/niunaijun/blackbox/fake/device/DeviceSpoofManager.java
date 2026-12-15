@@ -3,7 +3,16 @@ package top.niunaijun.blackbox.fake.device;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.text.TextUtils;
+import android.util.AtomicFile;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.Locale;
 
 import top.niunaijun.blackbox.BlackBoxCore;
@@ -24,6 +33,8 @@ public final class DeviceSpoofManager {
     private static final String KEY_FINGERPRINT = "fingerprint_";
     private static final String KEY_SERIAL = "serial_";
     private static final String KEY_ANDROID_ID = "android_id_";
+    private static final String GENERATED_ANDROID_IDS_DIR = "device-spoof-android-ids";
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     private DeviceSpoofManager() {
     }
@@ -58,7 +69,7 @@ public final class DeviceSpoofManager {
                 "oriole",
                 "google/oriole/oriole:12/SP1A.210812.015/7679548:user/release-keys",
                 "1A2B3C4D5E6F",
-                stableAndroidId("bbb_default_" + userId)
+                getOrCreateGeneratedAndroidId(userId)
         );
     }
 
@@ -71,7 +82,7 @@ public final class DeviceSpoofManager {
                 "s26plus",
                 "samsung/s26plus/s26plus:16/BBX1.260329.001/S26PLUS:user/release-keys",
                 "S26PBBX260329",
-                stableAndroidId("bbb_samsung_" + userId)
+                getOrCreateGeneratedAndroidId(userId)
         );
     }
 
@@ -143,7 +154,7 @@ public final class DeviceSpoofManager {
         String safeProduct = safeDevice;
         String safeFingerprint = safeBrand + "/" + safeProduct + "/" + safeDevice + ":16/BBX1.260329.001/BBB001:user/release-keys";
         String safeSerial = stableSerial(safeManufacturer + "_" + safeModel + "_" + userId);
-        String safeAndroidId = normalizeAndroidId(androidId, "bbb_custom_" + userId + "_" + safeDevice);
+        String safeAndroidId = normalizeAndroidId(androidId, userId);
         return new DeviceSpoofProfile(
                 safeManufacturer,
                 safeBrand,
@@ -178,23 +189,77 @@ public final class DeviceSpoofManager {
         return model.trim();
     }
 
-    private static String normalizeAndroidId(String androidId, String seed) {
+    private static String normalizeAndroidId(String androidId, int userId) {
         if (!TextUtils.isEmpty(androidId)) {
             String normalized = androidId.trim().toLowerCase(Locale.US);
             if (isValidAndroidId(normalized)) {
                 return normalized;
             }
         }
-        return stableAndroidId(seed);
+        return getOrCreateGeneratedAndroidId(userId);
     }
 
-    private static String stableAndroidId(String seed) {
-        String hash = Md5Utils.md5(seed);
-        if (TextUtils.isEmpty(hash)) {
-            return "0f0f0f0f0f0f0f0f";
+    private static synchronized String getOrCreateGeneratedAndroidId(int userId) {
+        File directory = new File(BlackBoxCore.getContext().getFilesDir(), GENERATED_ANDROID_IDS_DIR);
+        if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
+            Slog.w(TAG, "Could not create Android ID storage directory; using stable fallback");
+            return stableFallbackAndroidId(userId);
         }
-        String normalized = hash.toLowerCase(Locale.US);
-        return normalized.length() >= 16 ? normalized.substring(0, 16) : String.format(Locale.US, "%1$-16s", normalized).replace(' ', '0');
+
+        File idFile = new File(directory, "user-" + userId + ".id");
+        File lockFile = new File(directory, "user-" + userId + ".lock");
+        try (RandomAccessFile lockAccess = new RandomAccessFile(lockFile, "rw");
+             FileChannel channel = lockAccess.getChannel();
+             FileLock ignored = channel.lock()) {
+            String storedId = readGeneratedAndroidId(idFile);
+            if (isValidAndroidId(storedId)) {
+                return storedId;
+            }
+
+            String generatedId = generateRandomAndroidId();
+            AtomicFile atomicFile = new AtomicFile(idFile);
+            FileOutputStream output = atomicFile.startWrite();
+            try {
+                output.write(generatedId.getBytes(StandardCharsets.US_ASCII));
+                atomicFile.finishWrite(output);
+            } catch (IOException e) {
+                atomicFile.failWrite(output);
+                throw e;
+            }
+            return generatedId;
+        } catch (IOException e) {
+            Slog.w(TAG, "Could not persist generated Android ID; using stable fallback", e);
+            return stableFallbackAndroidId(userId);
+        }
+    }
+
+    private static String readGeneratedAndroidId(File idFile) throws IOException {
+        if (!idFile.isFile() || idFile.length() != 16) {
+            return null;
+        }
+        byte[] bytes = new byte[16];
+        try (RandomAccessFile input = new RandomAccessFile(idFile, "r")) {
+            input.readFully(bytes);
+            return new String(bytes, StandardCharsets.US_ASCII).toLowerCase(Locale.US);
+        }
+    }
+
+    private static String generateRandomAndroidId() {
+        byte[] bytes = new byte[8];
+        SECURE_RANDOM.nextBytes(bytes);
+        char[] hex = new char[bytes.length * 2];
+        final char[] alphabet = "0123456789abcdef".toCharArray();
+        for (int i = 0; i < bytes.length; i++) {
+            int value = bytes[i] & 0xff;
+            hex[i * 2] = alphabet[value >>> 4];
+            hex[i * 2 + 1] = alphabet[value & 0x0f];
+        }
+        return new String(hex);
+    }
+
+    private static String stableFallbackAndroidId(int userId) {
+        String hash = Md5Utils.md5("blackbox_android_id_fallback_" + BlackBoxCore.getHostPkg() + "_" + userId);
+        return TextUtils.isEmpty(hash) ? "0f0f0f0f0f0f0f0f" : hash.substring(0, 16).toLowerCase(Locale.US);
     }
 
     private static String stableSerial(String seed) {
