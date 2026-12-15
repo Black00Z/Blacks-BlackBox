@@ -43,8 +43,6 @@ dependencyResolutionManagement {
 rootProject.name = "NewBlackbox"
 
 include ':app'
-include ':webview-suffix-probe'
-project(':webview-suffix-probe').projectDir = file('tools/testing/webview-suffix-probe')
 include ':blackbox-gallery-stub'
 include(":black-reflection")
 include(":compiler")
